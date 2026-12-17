@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="320" viewBox="0 0 880 320" role="img" aria-label="Stylized view of the InfraMGT dashboard: KPI strip, live sparkline, endpoint health and activity rail">
+  <rect width="880" height="320" fill="#0b1220"/>
+  <rect x="12" y="12" width="856" height="296" rx="10" fill="#0d1526" stroke="#1f2d47"/>
+
+  <g font-family="ui-monospace, 'Courier New', monospace" font-size="12">
+    <circle cx="34" cy="34" r="5" fill="#3fb96f">
+      <animate attributeName="opacity" values="1;0.25;1" dur="1.6s" repeatCount="indefinite"/>
+    </circle>
+    <text x="48" y="38" fill="#8fb4e8">InfraMGT &#183; Inference fabric</text>
+    <text x="852" y="38" text-anchor="end" fill="#3fb96f">LIVE</text>
+
+    <g fill="#101a2e" stroke="#22314f">
+      <rect x="34"  y="56" width="150" height="40" rx="6"/>
+      <rect x="196" y="56" width="150" height="40" rx="6"/>
+      <rect x="358" y="56" width="150" height="40" rx="6"/>
+      <rect x="520" y="56" width="150" height="40" rx="6"/>
+      <rect x="682" y="56" width="162" height="40" rx="6"/>
+    </g>
+    <text x="109" y="73" text-anchor="middle" fill="#5f7799" font-size="10">NODES</text>
+    <text x="109" y="89" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">3 online</text>
+    <text x="271" y="73" text-anchor="middle" fill="#5f7799" font-size="10">ENDPOINTS</text>
+    <text x="271" y="89" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">4 healthy</text>
+    <text x="433" y="73" text-anchor="middle" fill="#5f7799" font-size="10">MODELS</text>
+    <text x="433" y="89" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">7 available</text>
+    <text x="595" y="73" text-anchor="middle" fill="#5f7799" font-size="10">ACTIVE / QUEUED</text>
+    <text x="595" y="89" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">2 / 1</text>
+    <text x="763" y="73" text-anchor="middle" fill="#5f7799" font-size="10">TOKENS/S</text>
+    <text x="763" y="89" text-anchor="middle" fill="#e6edf3" font-size="15" font-weight="bold">148</text>
+
+    <path d="M34 175 L94 160 L154 166 L214 138 L274 146 L334 118 L394 128 L454 100 L514 112 L574 84 L634 96 L694 72 L754 84 L814 62"
+          fill="none" stroke="#4c9ef5" stroke-width="2" pathLength="100" stroke-dasharray="100">
+      <animate attributeName="stroke-dashoffset" values="100;0;0" keyTimes="0;0.55;1" dur="4s" repeatCount="indefinite"/>
+    </path>
+    <text x="34" y="122" fill="#5f7799" font-size="10">token throughput, trailing window</text>
+
+    <g font-size="11">
+      <circle cx="44" cy="216" r="4" fill="#3fb96f"/>
+      <text x="58" y="220" fill="#c9d6ea">ollama-main &#183; 3 models loaded &#183; 12 ms</text>
+      <circle cx="44" cy="242" r="4" fill="#3fb96f"/>
+      <text x="58" y="246" fill="#c9d6ea">vllm-main &#183; 1 active, 1 queued &#183; tok/s ~148 (estimated)</text>
+      <circle cx="44" cy="268" r="4" fill="#c8a04a"/>
+      <text x="58" y="272" fill="#c9d6ea">mlx-studio &#183; reachable &#183; tokens n/a (not exposed)</text>
+    </g>
+
+    <g font-size="11">
+      <text x="852" y="172" text-anchor="end" fill="#5f7799" font-size="10">ACTIVITY</text>
+      <text x="852" y="196" text-anchor="end" fill="#7d93b8">14:32 endpoint online</text>
+      <text x="852" y="216" text-anchor="end" fill="#7d93b8">14:31 node snapshot 3/3</text>
+      <text x="852" y="236" text-anchor="end" fill="#7d93b8">14:28 model unloaded</text>
+      <text x="852" y="256" text-anchor="end" fill="#7d93b8">14:19 endpoint unreachable</text>
+      <text x="852" y="276" text-anchor="end" fill="#7d93b8">14:02 node online</text>
+    </g>
+  </g>
+</svg>

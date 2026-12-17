@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-label="InfraMGT architecture: node collectors and inference endpoints polled by a central server over Tailscale">
+  <defs>
+    <marker id="dot" markerWidth="6" markerHeight="6" refX="3" refY="3">
+      <circle cx="3" cy="3" r="2" fill="#4c9ef5"/>
+    </marker>
+  </defs>
+  <rect width="880" height="440" fill="#0b1220"/>
+  <text x="440" y="24" text-anchor="middle" font-family="ui-monospace, 'Courier New', monospace" font-size="12" fill="#4f6487">tailscale network (100.x.y.z) &#183; nothing exposed publicly</text>
+
+  <line x1="160" y1="90"  x2="430" y2="210" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
+  </line>
+  <line x1="160" y1="215" x2="430" y2="215" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.4s" repeatCount="indefinite"/>
+  </line>
+  <line x1="160" y1="340" x2="430" y2="220" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.8s" repeatCount="indefinite"/>
+  </line>
+  <line x1="560" y1="200" x2="700" y2="90"  stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
+  </line>
+  <line x1="560" y1="215" x2="700" y2="215" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.4s" repeatCount="indefinite"/>
+  </line>
+  <line x1="560" y1="230" x2="700" y2="340" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.8s" repeatCount="indefinite"/>
+  </line>
+  <line x1="495" y1="265" x2="495" y2="355" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
+  </line>
+
+  <circle r="3" fill="#7fe3a8">
+    <animateMotion path="M160 90 L430 210" dur="2.2s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#7fe3a8">
+    <animateMotion path="M160 215 L430 215" dur="2.6s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#7fe3a8">
+    <animateMotion path="M160 340 L430 220" dur="2.4s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#9ecbff">
+    <animateMotion path="M560 200 L700 90" dur="2.2s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#9ecbff">
+    <animateMotion path="M560 215 L700 215" dur="2.6s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#9ecbff">
+    <animateMotion path="M560 230 L700 340" dur="2.4s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#c8a04a">
+    <animateMotion path="M495 265 L495 355" dur="2.0s" repeatCount="indefinite"/>
+  </circle>
+
+  <g font-family="ui-monospace, 'Courier New', monospace" font-size="11">
+    <rect x="20" y="66" width="140" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="90" y="86" text-anchor="middle" fill="#e6edf3">workstation</text>
+    <text x="90" y="102" text-anchor="middle" fill="#5f7799">collector.py :8788</text>
+
+    <rect x="20" y="191" width="140" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="90" y="211" text-anchor="middle" fill="#e6edf3">mac-studio</text>
+    <text x="90" y="227" text-anchor="middle" fill="#5f7799">collector.py :8788</text>
+
+    <rect x="20" y="316" width="140" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="90" y="336" text-anchor="middle" fill="#e6edf3">lab-node</text>
+    <text x="90" y="352" text-anchor="middle" fill="#5f7799">collector.py :8788</text>
+
+    <rect x="430" y="176" width="130" height="78" rx="6" fill="#12213a" stroke="#4c9ef5"/>
+    <text x="495" y="198" text-anchor="middle" fill="#e6edf3">monitoring host</text>
+    <text x="495" y="215" text-anchor="middle" fill="#8fb4e8">python -m inframgt</text>
+    <text x="495" y="231" text-anchor="middle" fill="#5f7799">poll &#8594; SQLite</text>
+    <text x="495" y="247" text-anchor="middle" fill="#5f7799">:8787 JSON + SSE</text>
+
+    <rect x="700" y="66" width="160" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="780" y="86" text-anchor="middle" fill="#e6edf3">ollama :11434</text>
+    <text x="780" y="102" text-anchor="middle" fill="#5f7799">logical endpoint</text>
+
+    <rect x="700" y="191" width="160" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="780" y="211" text-anchor="middle" fill="#e6edf3">vllm :8000</text>
+    <text x="780" y="227" text-anchor="middle" fill="#5f7799">logical endpoint</text>
+
+    <rect x="700" y="316" width="160" height="48" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="780" y="336" text-anchor="middle" fill="#e6edf3">mlx / omlx :8000</text>
+    <text x="780" y="352" text-anchor="middle" fill="#5f7799">logical endpoint</text>
+
+    <rect x="335" y="355" width="320" height="60" rx="6" fill="#101a2e" stroke="#2a3f63"/>
+    <text x="495" y="378" text-anchor="middle" fill="#e6edf3">consumers</text>
+    <text x="495" y="398" text-anchor="middle" fill="#5f7799">browser dashboard &#183; Iron-Proxy &#183; Iron-Jarvis</text>
+
+    <text x="90" y="432" text-anchor="middle" fill="#4f6487">physical nodes: hardware only</text>
+    <text x="780" y="432" text-anchor="middle" fill="#4f6487">logical endpoints: models, queues, tokens</text>
+  </g>
+</svg>

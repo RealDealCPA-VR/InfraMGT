@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="230" viewBox="0 0 880 230" role="img" aria-label="InfraMGT: self-hosted inference fabric monitoring">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0b1220"/>
+      <stop offset="1" stop-color="#101d33"/>
+    </linearGradient>
+  </defs>
+  <rect width="880" height="230" fill="url(#bg)"/>
+  <g stroke="#182640" stroke-width="1">
+    <path d="M0 57.5 H880 M0 115 H880 M0 172.5 H880"/>
+    <path d="M110 0 V230 M220 0 V230 M330 0 V230 M440 0 V230 M550 0 V230 M660 0 V230 M770 0 V230"/>
+  </g>
+  <text x="440" y="96" text-anchor="middle" font-family="ui-monospace, 'Courier New', monospace" font-size="54" font-weight="bold" fill="#e6edf3" letter-spacing="6">InfraMGT</text>
+  <text x="440" y="128" text-anchor="middle" font-family="ui-monospace, 'Courier New', monospace" font-size="16" fill="#7d93b8">self-hosted inference fabric monitoring</text>
+  <text x="440" y="152" text-anchor="middle" font-family="ui-monospace, 'Courier New', monospace" font-size="12" fill="#4f6487">python 3.10+ stdlib &#183; zero dependencies &#183; read-only by design</text>
+  <line x1="200" y1="195" x2="680" y2="195" stroke="#23395c" stroke-width="2"/>
+  <circle cx="200" cy="195" r="5" fill="#3fb96f">
+    <animate attributeName="r" values="4;6;4" dur="2.4s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0.6;1;0.6" dur="2.4s" repeatCount="indefinite"/>
+  </circle>
+  <circle cx="440" cy="195" r="5" fill="#4c9ef5">
+    <animate attributeName="r" values="4;6;4" dur="2.4s" begin="0.8s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0.6;1;0.6" dur="2.4s" begin="0.8s" repeatCount="indefinite"/>
+  </circle>
+  <circle cx="680" cy="195" r="5" fill="#c8a04a">
+    <animate attributeName="r" values="4;6;4" dur="2.4s" begin="1.6s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0.6;1;0.6" dur="2.4s" begin="1.6s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3.5" fill="#9ecbff">
+    <animateMotion path="M200 195 L680 195" dur="3.6s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" dur="3.6s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3" fill="#7fe3a8">
+    <animateMotion path="M680 195 L200 195" dur="4.4s" repeatCount="indefinite"/>
+    <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.1;0.9;1" dur="4.4s" repeatCount="indefinite"/>
+  </circle>
+</svg>
