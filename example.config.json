@@ -1,0 +1,81 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "allowed_cidrs": ["100.64.0.0/10"]
+  },
+  "poll": {
+    "interval_s": 10,
+    "timeout_s": 4
+  },
+  "history": {
+    "enabled": true,
+    "db_path": "data/inframgt.db",
+    "retention_days": 14
+  },
+  "nodes": [
+    {
+      "id": "workstation",
+      "name": "Workstation RTX",
+      "url": "http://100.64.0.10:8788",
+      "token_env": "INFRAMGT_NODE_TOKEN",
+      "role": "primary"
+    },
+    {
+      "id": "mac-studio",
+      "name": "Mac Studio",
+      "url": "http://100.64.0.20:8788",
+      "token_env": "",
+      "role": "worker"
+    },
+    {
+      "id": "lab-node",
+      "name": "Lab Node",
+      "url": "http://100.64.0.30:8788",
+      "token_env": "",
+      "role": "worker"
+    }
+  ],
+  "endpoints": [
+    {
+      "id": "vllm-main",
+      "name": "vLLM on Workstation",
+      "engine": "vllm",
+      "base_url": "http://100.64.0.10:8000",
+      "api_key_env": "",
+      "node": "workstation"
+    },
+    {
+      "id": "ollama-main",
+      "name": "Ollama on Workstation",
+      "engine": "ollama",
+      "base_url": "http://100.64.0.10:11434",
+      "api_key_env": "",
+      "node": "workstation"
+    },
+    {
+      "id": "mlx-studio",
+      "name": "MLX on Mac Studio",
+      "engine": "auto",
+      "base_url": "http://100.64.0.20:8000",
+      "api_key_env": "",
+      "node": "mac-studio"
+    },
+    {
+      "id": "lab-distributed",
+      "name": "Distributed Lab Endpoint",
+      "engine": "auto",
+      "base_url": "http://100.64.0.30:8001",
+      "api_key_env": "",
+      "nodes": ["workstation", "mac-studio"]
+    },
+    {
+      "id": "openai-generic",
+      "name": "Generic OpenAI-Compatible",
+      "engine": "openai",
+      "base_url": "http://100.64.0.30:8000",
+      "api_key_env": "OPENAI_COMPAT_KEY",
+      "node": "lab-node"
+    }
+  ]
+}

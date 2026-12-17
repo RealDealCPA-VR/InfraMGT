@@ -1,0 +1,34 @@
+# systemd unit: node collector
+# Install: cp node-collector.service /etc/systemd/system/
+# Edit ExecStart first: replace <TAILSCALE_IP> with this node's Tailscale IP
+# (100.x.y.z) and CHANGEME with the node id used in config.json.
+#
+# Optional environment file (uncomment EnvironmentFile below, then create it):
+#   /etc/inframgt/collector.env
+#     INFRAMGT_NODE_TOKEN=<shared-secret>
+
+[Unit]
+Description=InfraMGT node collector (hardware telemetry)
+Documentation=https://github.com/RealDealCPA-VR/InfraMGT
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=inframgt
+Group=inframgt
+WorkingDirectory=/opt/inframgt
+# Uncomment and create the file to enable collector bearer auth:
+#EnvironmentFile=-/etc/inframgt/collector.env
+ExecStart=/usr/bin/python3 /opt/inframgt/collector.py serve --bind <TAILSCALE_IP> --port 8788 --node-id CHANGEME --token-env INFRAMGT_NODE_TOKEN
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

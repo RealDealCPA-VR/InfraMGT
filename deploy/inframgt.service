@@ -1,0 +1,31 @@
+# systemd unit: central monitoring server
+# Install: cp inframgt.service /etc/systemd/system/
+# Config is read from /etc/inframgt/config.json. The history database
+# defaults to data/inframgt.db relative to the config file, so the unit
+# grants write access to /etc/inframgt. Alternatively set history.db_path
+# in the config to a path under /var/lib/inframgt and adjust ReadWritePaths.
+
+[Unit]
+Description=InfraMGT monitoring server
+Documentation=https://github.com/RealDealCPA-VR/InfraMGT
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=inframgt
+Group=inframgt
+WorkingDirectory=/opt/inframgt
+ExecStart=/usr/bin/python3 -m inframgt --config /etc/inframgt/config.json
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/etc/inframgt
+
+[Install]
+WantedBy=multi-user.target

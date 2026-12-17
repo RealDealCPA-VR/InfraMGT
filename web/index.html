@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>InfraMGT</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-mark" aria-hidden="true">
+        <svg class="logo" width="16" height="16" viewBox="0 0 20 20" aria-hidden="true" focusable="false">
+          <rect x="1.5" y="1.5" width="7" height="5.5" rx="1.2"></rect>
+          <rect x="11.5" y="13" width="7" height="5.5" rx="1.2"></rect>
+          <path d="M5 7v4.5a2 2 0 0 0 2 2h4.5"></path>
+        </svg>
+      </span>
+      <div class="brand-text">
+        <span class="brand-name">InfraMGT</span>
+        <span class="brand-sub">Inference fabric</span>
+      </div>
+      <span class="readonly-tag">Read-only</span>
+    </div>
+    <div class="topbar-right">
+      <span id="status-pill" class="pill pill-idle"><span class="pill-dot"></span>Waiting</span>
+      <span id="live-indicator" class="live live-connecting"><span class="live-dot"></span>Connecting</span>
+      <span id="updated-clock" class="clock mono" title="Waiting for first update">-</span>
+      <button id="refresh-btn" class="btn" type="button">Refresh</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden>Connection lost. Retrying.</div>
+
+  <div class="shell">
+    <main class="main">
+      <section class="hero" aria-label="Fleet overview">
+        <span class="hero-eyebrow">Fleet overview</span>
+        <h1 id="hero-title" class="hero-title">Awaiting telemetry</h1>
+        <p id="hero-sub" class="hero-sub">Connecting to telemetry...</p>
+      </section>
+      <section id="kpis" class="kpis" aria-label="Summary"></section>
+      <nav class="tabs" role="tablist" aria-label="Views">
+        <button type="button" class="tab active" data-tab="topology" role="tab" aria-selected="true">Topology</button>
+        <button type="button" class="tab" data-tab="endpoints" role="tab" aria-selected="false">Endpoints<span class="tab-count" hidden></span></button>
+        <button type="button" class="tab" data-tab="nodes" role="tab" aria-selected="false">Nodes<span class="tab-count" hidden></span></button>
+        <button type="button" class="tab" data-tab="models" role="tab" aria-selected="false">Models<span class="tab-count" hidden></span></button>
+      </nav>
+      <section id="grid" class="grid" aria-live="polite"></section>
+      <footer class="foot">InfraMGT &middot; read-only telemetry API at <span class="mono">/api/v1/overview</span></footer>
+    </main>
+    <aside class="events-panel" aria-label="Recent events">
+      <h2 class="sec-label events-title">Activity</h2>
+      <p class="events-sub">State transitions &middot; last 24h</p>
+      <ul id="events-list" class="events-list"></ul>
+      <p class="events-foot">Read-only telemetry. Prompts and responses are never collected.</p>
+      <p class="events-foot events-legend">Measured &middot; estimated marked ~ &middot; n/a unavailable</p>
+    </aside>
+  </div>
+</body>
+</html>

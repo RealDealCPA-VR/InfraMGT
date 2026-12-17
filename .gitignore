@@ -1,0 +1,26 @@
+# Local runtime data and history
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Local config and secrets
+config.json
+.env
+*.local.json
+
+# Local preview harness and logs
+.preview/
+*.log
+*.pid
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
