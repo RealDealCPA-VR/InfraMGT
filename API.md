@@ -21,7 +21,7 @@ Reference for consumers of the InfraMGT server API, written against `inframgt/se
 Snapshots carry a `quality` object mapping dotted metric paths to one of `measured`, `estimated`, `unavailable`. Rules, implemented in `inframgt/models.py`:
 
 1. A null, missing, or non-finite value is always `unavailable`.
-2. A present value with an explicit `estimated` source entry is `estimated`. The server never fabricates this: token rates from counter deltas, load-derived CPU usage on macOS, derived memory percentages, and name-inferred model metadata are the usual sources.
+2. A present value with an explicit `estimated` source entry is `estimated`. The server never fabricates this: token rates from counter deltas, macOS CPU usage when the `top -l 1 -n 0` sample is unavailable (load-average fallback), derived memory percentages, and name-inferred model metadata are the usual sources.
 3. A present value with no source entry is `measured`.
 4. Model metadata paths `models.quantization` and `models.context_length` are `estimated` when the value was inferred (for example from the model filename) and `measured` when the engine reported it.
 
@@ -400,7 +400,7 @@ The node collector (`collector.py`) is a standalone HTTP server with two GET rou
 
 Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a strict `Content-Security-Policy` (`default-src 'none'; frame-ancestors 'none'`), including 401, 404 and 405 responses.
 
-Bind address: `--bind` defaults to `127.0.0.1`. `--tailscale` auto-detects the node's Tailscale IPv4 via `tailscale ip -4` and binds to it, falling back to `127.0.0.1` with a warning when Tailscale is not detected; a non-loopback bind without token auth also prints a warning. `--bind` and `--tailscale` are mutually exclusive.
+Bind address: `--bind` defaults to `127.0.0.1`. `--tailscale` auto-detects the node's Tailscale IPv4 via `tailscale ip -4` and binds to it, falling back to `127.0.0.1` with a warning when Tailscale is not detected; a non-loopback bind without token auth also prints a warning. The `tailscale` CLI is looked up on `PATH` and then in standard install locations: the macOS app bundle `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `C:\Program Files\Tailscale\tailscale.exe` (and the x86 equivalent) on Windows, and `/usr/bin` or `/usr/local/bin` on Linux. The server's `tailscale_ip` resolution uses the same lookup. `--bind` and `--tailscale` are mutually exclusive.
 
 Authentication is optional. Started with `--token-env NAME`, the collector compares the `Authorization: Bearer <token>` header against the value of that environment variable using a constant-time comparison. Missing or wrong header: `401 {"error": "unauthorized"}`. Without `--token-env` (or with an empty or unset variable) auth is disabled.
 
@@ -459,10 +459,12 @@ Field notes for anyone building an alternate collector:
 2. `node_id` echoes the `--node-id` argument (the server overrides identity from its own config, but the field is part of the schema).
 3. Every platform probe fails soft: an unavailable value is `null`, never an exception. Quality paths for null values must be `unavailable`.
 4. Quality paths are dotted: `cpu.usage_pct`, `cpu.load_1m`, `memory.used_bytes`, `memory.total_bytes`, `memory.available_bytes`, `memory.usage_pct`, `uptime_s`, `gpus.<i>.<field>` (fields: `memory_total_bytes`, `memory_used_bytes`, `utilization_pct`, `temperature_c`, `power_w`, `power_limit_w`, `fan_pct`), `disks.<i>.total_bytes`, `disks.<i>.used_bytes`.
-5. Mark derived values `estimated`: for example macOS CPU usage derived from load average, or `memory.usage_pct` computed from `used`/`total` rather than reported by the OS.
-6. The collector reads only aggregate hardware counters. It never reads user files, process arguments, prompts, or secrets. Errors and notes go in `notes`, not `error`.
-7. `GET /health` returns `{"status": "ok", "node_id": "...", "time": "..."}` for probes and load balancers.
-8. `python collector.py once --node-id NAME` prints one snapshot to stdout and exits; useful for smoke tests without opening a port.
+5. Mark derived values `estimated`: for example macOS CPU usage when the `top -l 1 -n 0` sample is unavailable (the load-average fallback), or `memory.usage_pct` computed from `used`/`total` rather than reported by the OS.
+6. `gpus[].vendor` is one of `nvidia`, `apple` or `amd`. NVIDIA GPUs come from `nvidia-smi` on all three platforms; Apple Silicon GPUs come from `ioreg` on macOS and leave `memory_total_bytes`, `temperature_c`, `power_w`, `power_limit_w` and `fan_pct` null; AMD GPUs come from amdgpu sysfs on Linux (appended after any NVIDIA GPUs with a continuing index). A machine with no detected GPU reports an empty `gpus` array, not an error.
+7. `disks` has one entry per fixed local drive on Windows (mounts like `C:\`); Linux and macOS report a single root `/` entry.
+8. The collector reads only aggregate hardware counters. It never reads user files, process arguments, prompts, or secrets. Errors and notes go in `notes`, not `error`.
+9. `GET /health` returns `{"status": "ok", "node_id": "...", "time": "..."}` for probes and load balancers.
+10. `python collector.py once --node-id NAME` prints one snapshot to stdout and exits; useful for smoke tests without opening a port.
 
 ## Integration guidance
 
@@ -540,7 +542,7 @@ es.onerror = () => { /* EventSource reconnects automatically. */ };
 | Quality | Meaning | Examples |
 |---|---|---|
 | `measured` | Reported directly by the source at sample time | GPU temperature and power from nvidia-smi; `requests.active` from vLLM Prometheus metrics; `cpu.load_1m` from the OS; engine-reported `total_prompt`/`total_generation` counters; disk usage from the OS |
-| `estimated` | Derived by InfraMGT or the collector; directional, not exact | `tokens.generation_per_sec` and `tokens.prompt_per_sec` computed from counter deltas between polls; macOS `cpu.usage_pct` derived from load average; `memory.usage_pct` computed from used and total; `models.quantization` and `models.context_length` inferred from the model filename; history buckets that averaged any estimated sample |
+| `estimated` | Derived by InfraMGT or the collector; directional, not exact | `tokens.generation_per_sec` and `tokens.prompt_per_sec` computed from counter deltas between polls; macOS `cpu.usage_pct` from the load-average fallback when `top -l 1 -n 0` is unavailable; `memory.usage_pct` computed from used and total; `models.quantization` and `models.context_length` inferred from the model filename; history buckets that averaged any estimated sample |
 | `unavailable` | The source does not report it, or the target is offline | Ollama request-queue metrics (engine does not expose them); MLX runtime metrics such as token rates and KV cache; anything on an offline node or unreachable endpoint (null); `nvidia-smi` fields reported `[N/A]` |
 
 Rules for consumers:

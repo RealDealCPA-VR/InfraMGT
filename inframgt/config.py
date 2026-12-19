@@ -9,8 +9,10 @@ import ipaddress
 import json
 import logging
 import os
+import shutil
 import socket
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -432,13 +434,47 @@ def apply_auto_discovery(config, discovered):
     return counts
 
 
+def _tailscale_bin() -> str | None:
+    """Return a usable tailscale executable path, or None.
+
+    shutil.which first, then common install locations: the macOS app bundle
+    and Homebrew paths, Windows Program Files, Linux standard paths.
+    Mirrors collector._tailscale_bin. Never raises.
+    """
+    try:
+        ts = shutil.which("tailscale")
+        if ts:
+            return ts
+        if sys.platform == "darwin":
+            candidates = (
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                "/usr/local/bin/tailscale",
+                "/opt/homebrew/bin/tailscale",
+            )
+        elif os.name == "nt":
+            candidates = (
+                r"C:\Program Files\Tailscale\tailscale.exe",
+                r"C:\Program Files (x86)\Tailscale\tailscale.exe",
+            )
+        else:
+            candidates = ("/usr/bin/tailscale", "/usr/local/bin/tailscale")
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+    except Exception:
+        return None
+
+
 def tailscale_ip():
     """Return this machine's Tailscale IPv4 address, or None.
 
     Runs `tailscale ip -4` with a 2 second timeout. Pure stdlib; never raises.
     """
     try:
-        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=2.0)
+        ts = _tailscale_bin()
+        cmd = [ts, "ip", "-4"] if ts else ["tailscale", "ip", "-4"]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
         if out.returncode != 0:
             return None
         for line in (out.stdout or "").splitlines():

@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -79,7 +80,7 @@ class MockCollectorHandler(BaseHTTPRequestHandler):
 
 
 # ---------------------------------------------------------------------------
-# Fake adapter (logical endpoints) — no inframgt.adapters needed
+# Fake adapter (logical endpoints) - no inframgt.adapters needed
 # ---------------------------------------------------------------------------
 
 FAKE_STATE = {"calls": 0, "fail_ids": set()}
@@ -1112,6 +1113,29 @@ class TestCliFlags(unittest.TestCase):
         self.assertIn("nodes: 0/0 online", text)
         self.assertIn("endpoints: 0/0 healthy", text)
         self.assertIn("errors: none", text)
+
+
+# ---------------------------------------------------------------------------
+# config._tailscale_bin (cross-platform tailscale CLI discovery)
+# ---------------------------------------------------------------------------
+
+class TestTailscaleBin(unittest.TestCase):
+    def test_which_result_wins(self):
+        with unittest.mock.patch.object(config_mod.shutil, "which",
+                                        return_value="C:/ts/tailscale.exe"):
+            self.assertEqual(config_mod._tailscale_bin(), "C:/ts/tailscale.exe")
+
+    def test_none_when_nothing_found(self):
+        with unittest.mock.patch.object(config_mod.shutil, "which", return_value=None), \
+                unittest.mock.patch.object(config_mod.os.path, "isfile", return_value=False):
+            self.assertIsNone(config_mod._tailscale_bin())
+
+    def test_candidate_found_when_which_fails(self):
+        with unittest.mock.patch.object(config_mod.shutil, "which", return_value=None), \
+                unittest.mock.patch.object(config_mod.os.path, "isfile", return_value=True):
+            result = config_mod._tailscale_bin()
+        self.assertIsNotNone(result)
+        self.assertIn("tailscale", result.lower())
 
 
 if __name__ == "__main__":

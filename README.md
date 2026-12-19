@@ -7,7 +7,7 @@
   &nbsp;
   <img src="assets/badge-stdlib.svg" alt="Zero third-party dependencies">
   &nbsp;
-  <img src="assets/badge-tests.svg" alt="127 tests">
+  <img src="assets/badge-tests.svg" alt="150 tests">
   &nbsp;
   <img src="assets/badge-readonly.svg" alt="Read-only API">
 </p>
@@ -103,7 +103,7 @@ Two roles, one process each. A node is a physical machine running `collector.py`
 
 1. The node collector serves hardware telemetry over HTTP on port 8788. It reports aggregate CPU, memory, disk and GPU counters only. It never reads user files, prompts, process arguments or secrets.
 2. The central server polls collectors and inference engines, persists samples to SQLite, and serves the JSON API, the SSE stream and the static dashboard on port 8787.
-3. The browser opens the dashboard over Tailscale. The collector binds to `127.0.0.1` by default; `--tailscale` auto-detects the node's Tailscale IPv4 with `tailscale ip -4` and falls back to `127.0.0.1` with a warning when Tailscale is missing. `--tailscale` and `--bind` are mutually exclusive.
+3. The browser opens the dashboard over Tailscale. The collector binds to `127.0.0.1` by default; `--tailscale` auto-detects the node's Tailscale IPv4 with `tailscale ip -4` and falls back to `127.0.0.1` with a warning when Tailscale is missing (`could not determine Tailscale IP (is the tailscale CLI installed?); falling back to 127.0.0.1`). The `tailscale` CLI is found on `PATH` and then in standard install locations: the macOS app bundle `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, `C:\Program Files\Tailscale\tailscale.exe` (and the x86 equivalent) on Windows, and `/usr/bin` or `/usr/local/bin` on Linux. The server resolves `tailscale_ip` for `--init --tailscale` the same way. `--tailscale` and `--bind` are mutually exclusive.
 
 ## 📡 What it monitors
 
@@ -137,7 +137,7 @@ Two roles, one process each. A node is a physical machine running `collector.py`
 2. Values reported directly by the engine are measured.
 3. Token per-second rates: an explicit rate gauge (llama.cpp) is measured. Otherwise the poller computes the rate from cumulative counter deltas between polls and marks it estimated. A rate is never fabricated after an engine restart or when the total went backwards.
 4. Quantization and context length inferred from model names or filenames are estimated.
-5. The node collector marks OS-derived values: Linux and Windows CPU usage is measured from counter deltas; macOS CPU usage is estimated from load average; `memory.usage_pct` is estimated when derived rather than reported.
+5. The node collector marks OS-derived values: Linux and Windows CPU usage is measured from counter deltas; macOS CPU usage is measured from the first `top -l 1 -n 0` sample, falling back to a load-average estimate (labeled estimated) when `top` is unavailable; `memory.usage_pct` is estimated when derived rather than reported.
 6. The UI prefixes estimated values with `~` or `≈` (with a tooltip) and shows unavailable values as `n/a`. Detail cells carry an explicit provenance chip. History buckets roll quality up: estimated wins over measured, measured over the raw member quality.
 
 ## 📊 Telemetry API
@@ -213,7 +213,7 @@ See `deploy/README.md` for Linux systemd, Windows Task Scheduler, macOS launchd 
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-127 tests: collector, adapters, backend and integration suites. The only conditional skip is a stub-collector smoke test that is skipped when local port 8788 is already in use. The individual suites run directly: `python tests/test_collector.py -v`, `python tests/test_adapters.py -v`, `python tests/test_backend.py -v`, `python tests/test_integration.py -v`. Frontend syntax check: `node --check web/app.js`. Tests bind to loopback only and never touch the network beyond 127.0.0.1.
+150 tests: collector, adapters, backend and integration suites. The only conditional skip is a stub-collector smoke test that is skipped when local port 8788 is already in use. The individual suites run directly: `python tests/test_collector.py -v`, `python tests/test_adapters.py -v`, `python tests/test_backend.py -v`, `python tests/test_integration.py -v`. Frontend syntax check: `node --check web/app.js`. Tests bind to loopback only and never touch the network beyond 127.0.0.1.
 
 ## 📁 Project layout
 
@@ -262,3 +262,4 @@ Design decisions:
 4. No live engines ran on the development machine; adapter paths were verified against mocks and fixtures.
 5. The collector binds to 127.0.0.1 by default; use `--tailscale` (auto-detected via `tailscale ip -4`) or an explicit `--bind` for network access.
 6. Application-layer auth is optional. By default access control is Tailscale membership plus the optional `allowed_cidrs` list; set `server.auth_token_env` to require a bearer token on API routes (`/api/v1/health` and static files stay open).
+7. Platform coverage: Windows, Linux and macOS are supported for both the server and the collector. GPU telemetry: NVIDIA via `nvidia-smi` on all three; Apple Silicon via `ioreg` on macOS (utilization and in-use memory only); AMD via sysfs on Linux (VRAM, utilization, temperature and power where the driver exposes them). Other GPUs show no GPU entry, not an error. The Windows collector reports all fixed local drives; Linux and macOS report the root filesystem.

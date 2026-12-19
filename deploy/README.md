@@ -43,7 +43,7 @@ Firewall: open the ports only for Tailscale peers, not for every interface. Exam
 
 ## macOS (launchd)
 
-No `brew services` formula is needed; launchd runs it directly. Save a plist like the sketch below as `/Library/LaunchDaemons/com.inframgt.collector.plist` (root-owned, `chown root:wheel`, mode 644). For the server, duplicate it with the server arguments and a different label.
+No `brew services` formula is needed; launchd runs it directly. Save a plist like the sketch below as `/Library/LaunchDaemons/com.inframgt.collector.plist` (root-owned, `chown root:wheel`, mode 644). For the server, duplicate it with the server arguments and a different label. Pass the token with the `EnvironmentVariables` plist key (launchd's equivalent of an `EnvironmentFile`) or export it in a wrapper script; keep it off the command line.
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,7 +56,7 @@ No `brew services` formula is needed; launchd runs it directly. Save a plist lik
     <string>/usr/bin/python3</string>
     <string>/opt/inframgt/collector.py</string>
     <string>serve</string>
-    <string>--bind</string><string>100.64.0.20</string>
+    <string>--tailscale</string>
     <string>--port</string><string>8788</string>
     <string>--node-id</string><string>mac-studio</string>
   </array>
@@ -71,6 +71,10 @@ No `brew services` formula is needed; launchd runs it directly. Save a plist lik
 ```
 
 Load it with `sudo launchctl load -w /Library/LaunchDaemons/com.inframgt.collector.plist`. Verify with `launchctl list | grep inframgt` and `curl http://127.0.0.1:8788/health`.
+
+The example uses `--tailscale`: the collector resolves the node's Tailscale IPv4 at startup and falls back to `127.0.0.1` if the CLI is missing. The `tailscale` CLI is found on `PATH` and then in standard install locations, so the Tailscale app's binary at `/Applications/Tailscale.app/Contents/MacOS/Tailscale` is auto-detected on a stock macOS install.
+
+macOS telemetry needs no sudo: CPU usage comes from `top -l 1 -n 0` (measured, with a load-average estimate as the fallback when `top` is unavailable) and Apple Silicon GPU data comes from `ioreg`, both runnable by any user.
 
 ## Tailscale binding
 
