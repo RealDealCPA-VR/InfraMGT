@@ -52,7 +52,7 @@ InfraMGT is a lightweight, self-hosted AI infrastructure monitoring dashboard. A
    python collector.py serve --tailscale --port 8788 --node-id workstation --token-env INFRAMGT_NODE_TOKEN
    ```
 
-   `--tailscale` binds the collector to the node's Tailscale IPv4, auto-detected via `tailscale ip -4`; without it the collector binds to `127.0.0.1`. `--token-env` requires a bearer token read from that environment variable (optional).
+   `--tailscale` binds the collector to the node's Tailscale IPv4, auto-detected via `tailscale ip -4`; without it the collector binds to `127.0.0.1`. `--token-env NAME` requires a bearer token read from that environment variable when it is set and non-empty; if the variable is unset or empty, auth is disabled. When `token_env` is set on the node entry, the central server sends `Authorization: Bearer <token>` to the collector on every poll.
 
 4. On the monitoring host, bind the server to its Tailscale IP and list the remote node in `config.json`:
 
@@ -73,7 +73,7 @@ InfraMGT is a lightweight, self-hosted AI infrastructure monitoring dashboard. A
    }
    ```
 
-   Everything else has defaults. Copy `example.config.json` for a fuller setup, or set the `INFRAMGT_CONFIG` environment variable and skip `--config` entirely. Then open `http://<tailscale-ip>:8787/`.
+   Everything else has defaults. Copy `example.config.json` for a fuller setup, or set the `INFRAMGT_CONFIG` environment variable and skip `--config` entirely. Then open `http://<tailscale-ip>:8787/`. Optional hardening: set `server.allowed_cidrs` to `["100.64.0.0/10"]` to reject clients outside the tailnet range, or set `server.auth_token_env` to the name of an environment variable holding a bearer token and open the dashboard once with `?token=YOUR_TOKEN`.
 
 ## 🖥️ What it looks like
 
