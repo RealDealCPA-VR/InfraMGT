@@ -4,10 +4,12 @@ Exposes GET routes only (plus HEAD); never stores or returns prompts,
 responses, secrets or API keys.
 """
 
+import hmac
 import ipaddress
 import json
-import logging
 import math
+import logging
+import os
 import queue
 import re
 import time
@@ -124,6 +126,26 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return any(addr in net for net in cidrs)
 
+    def _authorized(self, parsed):
+        """Optional bearer-token gate. If server.auth_token_env is set and its
+        env var has a non-empty value, the request must carry the token via
+        `Authorization: Bearer <t>` or `?token=<t>` (compared with
+        hmac.compare_digest). Returns True when no token is required."""
+        token_env = (self.server.ctx.get("config", {}).get("server", {})
+                     .get("auth_token_env") or "")
+        if not token_env:
+            return True
+        expected = os.environ.get(token_env) or ""
+        if not expected:
+            return True
+        got = ""
+        auth = self.headers.get("Authorization") or ""
+        if auth[:7].lower() == "bearer ":
+            got = auth[7:].strip()
+        if not got:
+            got = (parse_qs(parsed.query).get("token") or [""])[0]
+        return hmac.compare_digest(got, expected)
+
     # -- methods ------------------------------------------------------------------
     def do_GET(self):
         self._dispatch()
@@ -151,10 +173,15 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             parsed = urlparse(self.path)
             path = parsed.path
-            if path == "/api/v1/stream" and self.command == "GET":
-                self._handle_stream()
-                return
             if path.startswith("/api/"):
+                # Auth runs before any /api/ dispatch (including the SSE
+                # stream); health stays exempt and static stays open.
+                if path != "/api/v1/health" and not self._authorized(parsed):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                if path == "/api/v1/stream" and self.command == "GET":
+                    self._handle_stream()
+                    return
                 self._handle_api(path, parsed)
             else:
                 self._handle_static(path)

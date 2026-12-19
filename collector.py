@@ -6,7 +6,7 @@ collector. Reports ONLY aggregate hardware metrics: it never reads user
 files, prompts, process arguments, or secrets.
 
 Usage:
-    python collector.py serve [--bind 127.0.0.1] [--port 8788]
+    python collector.py serve [--tailscale] [--bind ADDR] [--port 8788]
                               [--node-id ID] [--token-env NAME]
     python collector.py once [--node-id ID]
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hmac
+import ipaddress
 import json
 import os
 import platform
@@ -81,6 +82,33 @@ def _parse_scalar(token: str) -> float | None:
 
 def _mib_to_bytes(value: float | None) -> int | None:
     return None if value is None else int(value * 1024 * 1024)
+
+
+def _tailscale_ip() -> str | None:
+    """Return this machine's Tailscale IPv4 address, or None if unavailable.
+
+    Runs `tailscale ip -4` and returns the first stripped line that parses as
+    an IPv4 address. Never raises.
+    """
+    try:
+        ts = shutil.which("tailscale")
+        cmd = [ts, "ip", "-4"] if ts else ["tailscale", "ip", "-4"]
+        out = _run_cmd(cmd, timeout=2.0)
+        if out is None or out.returncode != 0:
+            return None
+        for line in out.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                addr = ipaddress.ip_address(line)
+            except ValueError:
+                continue
+            if addr.version == 4:
+                return str(addr)
+        return None
+    except Exception:
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -559,6 +587,11 @@ class SnapshotHandler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
@@ -623,8 +656,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_serve = sub.add_parser("serve", help="serve snapshots over HTTP")
-    p_serve.add_argument("--bind", default="127.0.0.1",
+    p_serve.add_argument("--bind", default=None,
                          help="bind address (default 127.0.0.1; Tailscale IP or 0.0.0.0 allowed)")
+    p_serve.add_argument("--tailscale", action="store_true",
+                         help="bind to this machine's Tailscale IP (auto-detected via tailscale ip -4)")
     p_serve.add_argument("--port", type=int, default=8788)
     p_serve.add_argument("--node-id", default=default_node)
     p_serve.add_argument("--token-env", default=None,
@@ -639,9 +674,32 @@ def cmd_serve(args: argparse.Namespace) -> None:
     token = None
     if args.token_env:
         token = os.environ.get(args.token_env) or None  # empty/unset -> no auth
-    server = make_server(args.bind, args.port, args.node_id, token)
+
+    if args.tailscale and args.bind is not None:
+        raise SystemExit("use either --tailscale or --bind, not both")
+
+    if args.tailscale:
+        bind = _tailscale_ip()
+        if bind is None:
+            print("could not determine Tailscale IP; falling back to 127.0.0.1",
+                  file=sys.stderr)
+            bind = "127.0.0.1"
+    elif args.bind is None:
+        bind = "127.0.0.1"
+    else:
+        bind = args.bind
+
+    try:
+        non_loopback = not ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        non_loopback = bind != "localhost"
+    if non_loopback and token is None:
+        print("warning: binding to non-loopback address without token auth "
+              "(set --token-env)", file=sys.stderr)
+
+    server = make_server(bind, args.port, args.node_id, token)
     print(
-        f"inframgt collector serving on http://{args.bind}:{server.server_port} "
+        f"inframgt collector serving on http://{bind}:{server.server_port} "
         f"(node_id={args.node_id}, auth={'on' if token else 'off'})",
         file=sys.stderr,
     )

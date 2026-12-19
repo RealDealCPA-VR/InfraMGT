@@ -22,5 +22,6 @@ __pycache__/
 # OS / editors
 .DS_Store
 Thumbs.db
+nul
 .idea/
 .vscode/

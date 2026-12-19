@@ -9,12 +9,21 @@ import ipaddress
 import json
 import logging
 import os
+import socket
+import subprocess
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 log = logging.getLogger("inframgt.config")
 
+# Ports probed by probe_local() when no explicit list is given.
+DEFAULT_PROBE_PORTS = [8788, 11434, 8000, 8001, 8080, 1234]
+
 DEFAULT_CONFIG = {
-    "server": {"host": "127.0.0.1", "port": 8787, "allowed_cidrs": []},
+    "server": {"host": "127.0.0.1", "port": 8787, "allowed_cidrs": [], "auto_discover": True,
+               "auth_token_env": ""},
     "poll": {"interval_s": 10, "timeout_s": 4},
     "history": {"enabled": True, "db_path": "data/inframgt.db", "retention_days": 14},
     "nodes": [],
@@ -40,7 +49,9 @@ def load_config(path=None):
     if path is None:
         path = os.environ.get("INFRAMGT_CONFIG") or "config.json"
     p = Path(path)
+    created = False
     if not p.exists():
+        created = True
         log.info("config file %s not found; creating default config", p.resolve())
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +72,7 @@ def load_config(path=None):
         raise ValueError("config file %s must contain a JSON object at the top level" % p)
     config["_config_path"] = str(p.resolve())
     _normalize(config, p.resolve().parent)
+    _maybe_auto_discover(config, config_path=p if created else None)
     return config
 
 
@@ -100,6 +112,16 @@ def _normalize(config, base_dir):
         except ValueError as e:
             raise ValueError("config server.allowed_cidrs entry %r is not a valid CIDR: %s" % (c, e))
     server["allowed_cidrs"] = cidrs
+    auto = server.get("auto_discover", True)
+    if not isinstance(auto, bool):
+        raise ValueError("config server.auto_discover must be a boolean")
+    server["auto_discover"] = auto
+    # auth_token_env: NAME of an env var holding the bearer token (optional).
+    # The value never lives in the config; empty string disables token auth.
+    token_env = server.get("auth_token_env", "")
+    if not isinstance(token_env, str):
+        raise ValueError("config server.auth_token_env must be a string")
+    server["auth_token_env"] = token_env
 
     # --- poll ---------------------------------------------------------------
     poll = config.get("poll")
@@ -191,6 +213,246 @@ def _normalize(config, base_dir):
         for ref in ep["nodes"]:
             if ref not in node_ids:
                 log.warning("endpoint %s references unknown node id %r", eid, ref)
+
+
+def _write_discovered_config(config, p):
+    """Persist a newly created config after discovery added entries.
+
+    Writes the normalized config (without the internal _config_path key) as
+    pretty JSON. Logs a warning and returns False on failure; never raises.
+    Only ever called for a config file this call created."""
+    try:
+        to_write = {k: v for k, v in config.items() if k != "_config_path"}
+        p.write_text(json.dumps(to_write, indent=2) + "\n", encoding="utf-8")
+        return True
+    except Exception as e:
+        log.warning("could not write discovered entries to config file %s: %s", p, e)
+        return False
+
+
+def _maybe_auto_discover(config, config_path=None):
+    """Run local service discovery when enabled and the config is empty.
+
+    Never raises. Skipped entirely when INFRAMGT_NO_DISCOVERY is set to a
+    truthy value (used by tests and offline environments). When config_path
+    is given (the config file was newly created by load_config) and discovery
+    added entries, the config is written back so the user gets a real starter
+    config.json containing the discovered entries."""
+    try:
+        env_flag = os.environ.get("INFRAMGT_NO_DISCOVERY", "")
+        if env_flag and env_flag.lower() not in ("0", "false", "no", "off"):
+            return
+        if not config.get("server", {}).get("auto_discover", True):
+            return
+        if config.get("nodes") or config.get("endpoints"):
+            return
+        discovered = probe_local()
+        added = apply_auto_discovery(config, discovered)
+        if added["nodes"] or added["endpoints"]:
+            if config_path is not None and _write_discovered_config(config, config_path):
+                log.info("auto-discovered %d local nodes, %d endpoints; "
+                         "written to %s",
+                         added["nodes"], added["endpoints"], config_path)
+            else:
+                log.info("auto-discovered %d local nodes, %d endpoints; "
+                         "edit config.json to customize",
+                         added["nodes"], added["endpoints"])
+    except Exception:
+        log.debug("auto-discovery skipped", exc_info=True)
+
+
+def _http_get_json(url, timeout):
+    """GET a URL and parse JSON. Returns (status, parsed, text) or None on
+    any error. Never raises."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "inframgt/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read()
+        text = body.decode("utf-8", "replace")
+        try:
+            parsed = json.loads(text)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        return status, parsed, text
+    except Exception:
+        return None
+
+
+def _probe_one(port, timeout):
+    """Probe one port for a known local service. Returns (node_or_None,
+    endpoint_or_None). Never raises."""
+    base = "http://127.0.0.1:%d" % port
+    # InfraMGT collector on 8788.
+    if port == 8788:
+        res = _http_get_json(base + "/v1/snapshot", timeout)
+        if res and res[0] == 200 and isinstance(res[1], dict):
+            data = res[1]
+            if data.get("schema") == "inframgt.collector.v1" or ("node_id" in data and "cpu" in data):
+                return ({"id": "local", "name": "Local node", "url": base,
+                         "token_env": "", "role": "local"}, None)
+        return None, None
+    # Ollama.
+    if port == 11434:
+        res = _http_get_json(base + "/api/tags", timeout)
+        if res and res[0] == 200 and isinstance(res[1], dict) and isinstance(res[1].get("models"), list):
+            return None, ({"id": "ollama-local", "name": "Ollama (local)", "engine": "ollama",
+                           "base_url": base, "api_key_env": ""})
+        return None, None
+    # vLLM (8000/8001).
+    if port in (8000, 8001):
+        res = _http_get_json(base + "/v1/models", timeout)
+        models_ok = bool(res and res[0] == 200 and isinstance(res[1], dict))
+        if not models_ok:
+            return None, None
+        metrics = _http_get_json(base + "/metrics", timeout)
+        is_vllm = bool(metrics and isinstance(metrics[2], str) and "vllm:" in metrics[2])
+        if is_vllm:
+            return None, ({"id": "vllm-local", "name": "vLLM (local)", "engine": "vllm",
+                           "base_url": base, "api_key_env": ""})
+        return None, ({"id": "openai-local", "name": "OpenAI-compatible (local)", "engine": "auto",
+                       "base_url": base, "api_key_env": ""})
+    # llama.cpp server.
+    if port == 8080:
+        res = _http_get_json(base + "/props", timeout)
+        if res and res[0] == 200 and isinstance(res[1], dict) and (
+                "default_generation_settings" in res[1] or "total_slots" in res[1]):
+            return None, ({"id": "llamacpp-local", "name": "llama.cpp (local)", "engine": "llamacpp",
+                           "base_url": base, "api_key_env": ""})
+        return None, None
+    # Generic OpenAI-compatible (LM Studio on 1234 and others).
+    res = _http_get_json(base + "/v1/models", timeout)
+    if res and res[0] == 200 and isinstance(res[1], dict) and isinstance(res[1].get("data"), list):
+        return None, ({"id": "openai-local", "name": "OpenAI-compatible (local)", "engine": "openai",
+                       "base_url": base, "api_key_env": ""})
+    return None, None
+
+
+def probe_local(http_timeout=0.4, ports=None):
+    """Probe 127.0.0.1 for known local services and return what was found.
+
+    Returns a dict {"nodes": [...], "endpoints": [...]} containing only the
+    entries actually discovered. Pure stdlib, short timeouts, probes run in
+    parallel threads and every exception is swallowed: this never raises.
+    Nothing is logged about probes (no secrets, no noise)."""
+    ports = list(ports) if ports else list(DEFAULT_PROBE_PORTS)
+    nodes = []
+    endpoints = []
+    results = {}
+    try:
+        with ThreadPoolExecutor(max_workers=min(len(ports), 8) or 1) as pool:
+            futures = {pool.submit(_probe_one, p, http_timeout): p for p in ports}
+            for fut, port in futures.items():
+                try:
+                    results[port] = fut.result()
+                except Exception:
+                    results[port] = (None, None)
+    except Exception:
+        return {"nodes": nodes, "endpoints": endpoints}
+    # Collector (8788) defines the local node; endpoints reference it.
+    collector = results.get(8788)
+    if collector and collector[0]:
+        nodes.append(collector[0])
+    seen_urls = set()
+    seen_ids = set()
+    for port in ports:
+        ep = results.get(port, (None, None))[1]
+        if not ep:
+            continue
+        if ep["base_url"] in seen_urls:
+            continue
+        seen_urls.add(ep["base_url"])
+        if ep["id"] in seen_ids:
+            # Two services advertise the same id (e.g. two OpenAI-compatible
+            # servers): rename the later one to carry the port. The first
+            # occurrence keeps its id and name.
+            new_id = "%s-%d" % (ep["id"], port)
+            ep["id"] = new_id
+            name = ep.get("name") or new_id
+            if str(port) not in name:
+                name = "%s (port %d)" % (name, port)
+            ep["name"] = name
+        seen_ids.add(ep["id"])
+        endpoints.append(ep)
+    node_ids = [n["id"] for n in nodes]
+    for ep in endpoints:
+        ep["nodes"] = list(node_ids)
+    return {"nodes": nodes, "endpoints": endpoints}
+
+
+def apply_auto_discovery(config, discovered):
+    """Merge discovered nodes/endpoints into config in place.
+
+    Only applies when config["server"]["auto_discover"] is truthy AND the
+    config has no nodes and no endpoints (user intent is preserved). Duplicates
+    are skipped by node id / url and endpoint id / base_url. Returns counts
+    {"nodes": n, "endpoints": m} of entries added. Never touches anything else.
+    """
+    counts = {"nodes": 0, "endpoints": 0}
+    try:
+        if not isinstance(config, dict):
+            return counts
+        if not config.get("server", {}).get("auto_discover", True):
+            return counts
+        if config.get("nodes") or config.get("endpoints"):
+            return counts
+        new_nodes = [n for n in (discovered.get("nodes") or []) if isinstance(n, dict) and n.get("id")]
+        new_endpoints = [e for e in (discovered.get("endpoints") or []) if isinstance(e, dict) and e.get("id")]
+        existing_nodes = config.setdefault("nodes", [])
+        existing_endpoints = config.setdefault("endpoints", [])
+        if not isinstance(existing_nodes, list):
+            existing_nodes = config["nodes"] = []
+        if not isinstance(existing_endpoints, list):
+            existing_endpoints = config["endpoints"] = []
+        node_ids = {n.get("id") for n in existing_nodes if isinstance(n, dict)}
+        node_urls = {n.get("url") for n in existing_nodes if isinstance(n, dict)}
+        ep_ids = {e.get("id") for e in existing_endpoints if isinstance(e, dict)}
+        ep_urls = {e.get("base_url") for e in existing_endpoints if isinstance(e, dict)}
+        for n in new_nodes:
+            if n["id"] in node_ids or n.get("url") in node_urls:
+                continue
+            entry = {"id": n["id"], "name": n.get("name") or n["id"], "url": n.get("url", ""),
+                     "token_env": n.get("token_env", ""), "role": n.get("role", "")}
+            existing_nodes.append(entry)
+            node_ids.add(entry["id"])
+            node_urls.add(entry["url"])
+            counts["nodes"] += 1
+        for e in new_endpoints:
+            if e["id"] in ep_ids or e.get("base_url") in ep_urls:
+                continue
+            entry = {"id": e["id"], "name": e.get("name") or e["id"], "engine": e.get("engine", "auto"),
+                     "base_url": e.get("base_url", ""), "api_key_env": e.get("api_key_env", ""),
+                     "nodes": list(e.get("nodes") or [])}
+            existing_endpoints.append(entry)
+            ep_ids.add(entry["id"])
+            ep_urls.add(entry["base_url"])
+            counts["endpoints"] += 1
+    except Exception:
+        log.debug("apply_auto_discovery failed", exc_info=True)
+    return counts
+
+
+def tailscale_ip():
+    """Return this machine's Tailscale IPv4 address, or None.
+
+    Runs `tailscale ip -4` with a 2 second timeout. Pure stdlib; never raises.
+    """
+    try:
+        out = subprocess.run(["tailscale", "ip", "-4"], capture_output=True, text=True, timeout=2.0)
+        if out.returncode != 0:
+            return None
+        for line in (out.stdout or "").splitlines():
+            candidate = line.strip()
+            if not candidate:
+                continue
+            try:
+                ipaddress.IPv4Address(candidate)
+                return candidate
+            except ValueError:
+                continue
+        return None
+    except Exception:
+        return None
 
 
 def sanitized_config(config):

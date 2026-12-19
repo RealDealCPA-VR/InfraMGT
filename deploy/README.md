@@ -4,11 +4,15 @@ InfraMGT runs two processes: the node collector on each compute node, and the ce
 
 Rule for every platform: bind both processes to the Tailscale IP (100.x.y.z) of the machine, or front them with `tailscale serve`. Never bind 0.0.0.0 on an untrusted network.
 
+The collector can find its own Tailscale IP: run `python collector.py serve --tailscale --port 8788 --node-id <id> --token-env INFRAMGT_NODE_TOKEN`. This is the simplest secure way to run a node: it asks `tailscale ip -4` for the address, so no unit file or task needs a hardcoded IP. If the tailscale CLI is missing it falls back to 127.0.0.1 with a note on stderr. Pass either `--tailscale` or `--bind`, not both.
+
+Quick local trial (no Tailscale): start the collector on loopback with `python collector.py serve --port 8788 --node-id test-node`, then start the server in another terminal from the repo root with `python -m inframgt --config config.json`. Open `http://127.0.0.1:8787` for the dashboard and `curl http://127.0.0.1:8788/health` for the collector. Everything stays on 127.0.0.1, so nothing leaves the machine.
+
 ## Linux (systemd)
 
 1. Create a service user: `sudo useradd -r -s /usr/sbin/nologin inframgt`.
 2. Copy the repository to `/opt/inframgt` and chown it to `inframgt`.
-3. Edit `deploy/node-collector.service`: replace `<TAILSCALE_IP>` with the node's Tailscale IP and `CHANGEME` with the node id from your config.
+3. Edit `deploy/node-collector.service`: replace `<TAILSCALE_IP>` with the node's Tailscale IP and `CHANGEME` with the node id from your config. Alternatively, drop the `--bind` argument from `ExecStart` and add `--tailscale` so the collector detects the IP itself at startup.
 4. Copy both unit files to `/etc/systemd/system/`.
 5. Optional: create `/etc/inframgt/collector.env` with `INFRAMGT_NODE_TOKEN=<shared-secret>` and uncomment the `EnvironmentFile` line in the collector unit.
 6. Reload and start: `sudo systemctl daemon-reload`, then `sudo systemctl enable --now node-collector.service` on each node, and `sudo systemctl enable --now inframgt.service` on the monitor host.
@@ -20,12 +24,12 @@ The server unit grants write access to `/etc/inframgt` because the history datab
 
 Run the collector and server under `python.exe` (console visible) or `pythonw.exe` (no window). Example command lines, assuming the repo is at `C:\inframgt`:
 
-1. Collector: `"C:\Python312\python.exe" "C:\inframgt\collector.py" serve --bind 100.64.0.10 --port 8788 --node-id workstation --token-env INFRAMGT_NODE_TOKEN`
+1. Collector: `"C:\Python312\python.exe" "C:\inframgt\collector.py" serve --tailscale --port 8788 --node-id workstation --token-env INFRAMGT_NODE_TOKEN` (or use `--bind 100.64.0.10` instead of `--tailscale` if you prefer a fixed address).
 2. Server: `"C:\Python312\python.exe" -m inframgt --config "C:\inframgt\config.json"` (run with `C:\inframgt` as the working directory, or use an absolute config path and start in that folder).
 
 Register them with `schtasks`:
 
-1. `schtasks /Create /TN "InfraMGT collector" /SC ONSTART /RU SYSTEM /TR "\"C:\Python312\python.exe\" \"C:\inframgt\collector.py\" serve --bind 100.64.0.10 --port 8788 --node-id workstation"`
+1. `schtasks /Create /TN "InfraMGT collector" /SC ONSTART /RU SYSTEM /TR "\"C:\Python312\python.exe\" \"C:\inframgt\collector.py\" serve --tailscale --port 8788 --node-id workstation --token-env INFRAMGT_NODE_TOKEN"`
 2. `schtasks /Create /TN "InfraMGT server" /SC ONSTART /RU SYSTEM /TR "cmd /c cd /d C:\inframgt && \"C:\Python312\python.exe\" -m inframgt --config C:\inframgt\config.json"`
 
 For finer control (working directory, restart on failure, delayed start), use the Task Scheduler GUI: Create Task, set the action to the same command lines, and set "Start in" to the repo folder.
@@ -70,8 +74,8 @@ Load it with `sudo launchctl load -w /Library/LaunchDaemons/com.inframgt.collect
 
 ## Tailscale binding
 
-1. Find the machine's Tailscale IP with `tailscale ip -4`.
-2. Pass it to the collector with `--bind 100.x.y.z`, and to the server with `--host 100.x.y.z` or `server.host` in the config.
+1. Find the machine's Tailscale IP with `tailscale ip -4`, or let the collector do it: pass `--tailscale` and it binds to that address automatically (falling back to 127.0.0.1 if the CLI is unavailable).
+2. Pass a fixed address instead if you prefer: `--bind 100.x.y.z` for the collector, `--host 100.x.y.z` or `server.host` in the config for the server.
 3. Alternatively, keep both on localhost and expose them with `tailscale serve`: `tailscale serve --bg --https 443 http://127.0.0.1:8787`. The dashboard and API then work over your tailnet without touching the firewall.
 4. The server also accepts `server.allowed_cidrs` (for example `["100.64.0.0/10"]`) to reject clients outside the tailnet range. The collector accepts a shared bearer token via `--token-env` and the `Authorization` header.
 5. Never expose either process to the public internet. The server is read-only, but it still reveals node inventory and load.

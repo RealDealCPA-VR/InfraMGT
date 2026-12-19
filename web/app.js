@@ -37,8 +37,8 @@ const SEVERITY_CLS = {
   error: "dot-crit", critical: "dot-crit", outage: "dot-crit",
 };
 
-const EMPTY_ENDPOINTS = "No inference endpoints configured. Add one in config.json. See the configuration docs for details.";
-const EMPTY_NODES = "No compute nodes configured. Add one in config.json. See the configuration docs for details.";
+const EMPTY_ENDPOINTS = "No endpoints configured. Run python -m inframgt --init or add an endpoint in config.json, then restart the server.";
+const EMPTY_NODES = "No nodes configured. Run python -m inframgt --init or add a node in config.json, then restart the server.";
 
 const CONN_LABEL = { connecting: "Connecting", live: "Live", reconnecting: "Reconnecting" };
 
@@ -175,12 +175,64 @@ function rateKPIHTML(ov, path, v) {
 }
 
 /* ---- API helpers ---- */
-function showBanner() { const b = $("#banner"); if (b) b.hidden = false; }
+function showBanner() {
+  const b = $("#banner");
+  if (b) { b.textContent = "Connection lost. Retrying."; b.hidden = false; }
+}
+
+function showUnauthorizedBanner() {
+  const b = $("#banner");
+  if (!b) return;
+  b.textContent = "Unauthorized. Open the dashboard with ?token=YOUR_TOKEN once, " +
+    "or configure server.auth_token_env.";
+  b.hidden = false;
+}
+
 function hideBanner() { const b = $("#banner"); if (b) b.hidden = true; }
 
+/* ---- Optional bearer token ----
+   When the dashboard is opened as ?token=SECRET once, the token is kept in
+   sessionStorage and removed from the address bar so it does not linger in
+   the URL or history. Every API fetch then sends it as a Bearer header, and
+   the SSE stream carries it as ?token= (EventSource cannot set headers). */
+const TOKEN_STORAGE_KEY = "inframgt_token";
+let TOKEN = "";
+
+(function loadToken() {
+  let fromUrl = null;
+  try { fromUrl = new URLSearchParams(location.search).get("token"); } catch (e) { fromUrl = null; }
+  if (fromUrl) {
+    TOKEN = fromUrl;
+    try { sessionStorage.setItem(TOKEN_STORAGE_KEY, fromUrl); } catch (e) { /* storage unavailable */ }
+    try {
+      const url = new URL(location.href);
+      url.searchParams.delete("token");
+      history.replaceState(null, "", url.toString());
+    } catch (e) { /* keep the URL as-is on older engines */ }
+  } else {
+    try { TOKEN = sessionStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (e) { TOKEN = ""; }
+  }
+})();
+
+function authToken() {
+  if (TOKEN) return TOKEN;
+  try { return sessionStorage.getItem(TOKEN_STORAGE_KEY) || ""; } catch (e) { return ""; }
+}
+
+function authHeaders(base) {
+  const headers = base || {};
+  const token = authToken();
+  if (token) headers.Authorization = "Bearer " + token;
+  return headers;
+}
+
 async function apiGet(path) {
-  const resp = await fetch(path, { headers: { Accept: "application/json" } });
-  if (!resp.ok) throw new Error("HTTP " + resp.status);
+  const resp = await fetch(path, { headers: authHeaders({ Accept: "application/json" }) });
+  if (!resp.ok) {
+    const err = new Error(resp.status === 401 ? "HTTP 401: unauthorized" : "HTTP " + resp.status);
+    err.status = resp.status;
+    throw err;
+  }
   return await resp.json();
 }
 
@@ -1215,7 +1267,8 @@ async function fetchOverview() {
     const ov = await apiGet(OVERVIEW_URL);
     applyOverview(ov);
   } catch (e) {
-    showBanner();
+    if (e && e.status === 401) showUnauthorizedBanner();
+    else showBanner();
   }
 }
 
@@ -1256,9 +1309,14 @@ function onEventsActivate(e) {
   else gotoNode(el.getAttribute("data-goto-node"));
 }
 
+function streamURL() {
+  const token = authToken();
+  return token ? STREAM_URL + "?token=" + encodeURIComponent(token) : STREAM_URL;
+}
+
 function connectStream() {
   let es;
-  try { es = new EventSource(STREAM_URL); } catch (e) { state.conn = "reconnecting"; renderConn(); return; }
+  try { es = new EventSource(streamURL()); } catch (e) { state.conn = "reconnecting"; renderConn(); return; }
   es.addEventListener("state", function (ev) {
     try { applyOverview(JSON.parse(ev.data)); } catch (err) { /* malformed frame: keep last state */ }
   });

@@ -5,6 +5,7 @@ Run from the repo root:  python tests/test_collector.py -v
 import json
 import sys
 import threading
+import unittest.mock
 import unittest
 import urllib.error
 import urllib.request
@@ -198,6 +199,43 @@ class TestSnapshot(unittest.TestCase):
             self.assertLessEqual(mem_pct, 100.0)
 
 
+class TestTailscaleIp(unittest.TestCase):
+    def test_success(self):
+        fake = unittest.mock.Mock(returncode=0, stdout="100.64.0.10\n")
+        with unittest.mock.patch.object(collector, "_run_cmd", return_value=fake):
+            self.assertEqual(collector._tailscale_ip(), "100.64.0.10")
+
+    def test_command_failure_returns_none(self):
+        fake = unittest.mock.Mock(returncode=1, stdout="")
+        with unittest.mock.patch.object(collector, "_run_cmd", return_value=fake):
+            self.assertIsNone(collector._tailscale_ip())
+
+    def test_unparsable_output_returns_none(self):
+        fake = unittest.mock.Mock(returncode=0, stdout="not-an-ip\nfd7a::1\n")
+        with unittest.mock.patch.object(collector, "_run_cmd", return_value=fake):
+            self.assertIsNone(collector._tailscale_ip())
+
+    def test_exception_returns_none(self):
+        with unittest.mock.patch.object(collector, "_run_cmd",
+                                        side_effect=OSError("boom")):
+            self.assertIsNone(collector._tailscale_ip())
+
+
+class TestServeArgs(unittest.TestCase):
+    def test_serve_defaults(self):
+        args = collector.build_parser().parse_args(["serve"])
+        self.assertIsNone(args.bind)
+        self.assertFalse(args.tailscale)
+
+    def test_serve_tailscale_flag(self):
+        args = collector.build_parser().parse_args(["serve", "--tailscale"])
+        self.assertTrue(args.tailscale)
+
+    def test_serve_bind_still_accepted(self):
+        args = collector.build_parser().parse_args(["serve", "--bind", "0.0.0.0"])
+        self.assertEqual(args.bind, "0.0.0.0")
+
+
 class TestHTTP(unittest.TestCase):
     TOKEN = "secret"
 
@@ -249,6 +287,18 @@ class TestHTTP(unittest.TestCase):
         status, body = http_get(self.base("/nope"), token=self.TOKEN)
         self.assertEqual(status, 404)
         self.assertEqual(body, {"error": "not found"})
+
+    def test_security_headers(self):
+        req = urllib.request.Request(self.base("/health"))
+        req.add_header("Authorization", f"Bearer {self.TOKEN}")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            headers = resp.headers
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Referrer-Policy"], "no-referrer")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Content-Security-Policy"],
+                         "default-src 'none'; frame-ancestors 'none'")
 
 
 if __name__ == "__main__":

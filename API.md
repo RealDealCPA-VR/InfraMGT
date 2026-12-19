@@ -10,7 +10,7 @@ Reference for consumers of the InfraMGT server API, written against `inframgt/se
 4. Errors: every non-200 response is JSON with a single `"error"` string key.
 5. Caching: every API response carries `Cache-Control: no-store`.
 6. Timestamps: `generated_at` and `last_seen` are UTC ISO-8601 strings (for example `2026-12-16T12:00:10.512345+00:00`). Event `ts` and history point `ts` are integer Unix seconds. The collector uses a compact UTC form (`2026-12-16T12:00:10Z`).
-7. Authentication: none at the application layer. Access control is network-level: put the server on Tailscale and optionally set `server.allowed_cidrs`. A client outside every allowed CIDR gets `403 {"error": "forbidden"}`. An empty `allowed_cidrs` list allows all clients, so bind to the Tailscale interface or firewall the port.
+7. Authentication: access control is network-level by default: put the server on Tailscale and optionally set `server.allowed_cidrs`. A client outside every allowed CIDR gets `403 {"error": "forbidden"}`. An empty `allowed_cidrs` list allows all clients, so bind to the Tailscale interface or firewall the port. An optional application-layer bearer token is enabled by `server.auth_token_env` (the NAME of an environment variable holding the token): when set and the variable is non-empty, all `/api/*` routes except `/api/v1/health` require `Authorization: Bearer <token>` or `?token=<token>`; a missing or wrong token returns `401 {"error": "unauthorized"}`. The comparison is constant time (`hmac.compare_digest`). Static files (`/`, `/app.js`, `/styles.css`) and `/api/v1/health` stay open. For the dashboard, open it once with `?token=YOUR_TOKEN` in the URL: the JavaScript reads the token, stores it in `sessionStorage`, strips it from the URL, and afterwards sends the Authorization header on API fetches and `?token=` on the SSE stream; on a 401 it shows a banner explaining to reopen the dashboard with the token. API consumers should send the same header (see Integration guidance).
 8. Security headers: all responses carry `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a strict `Content-Security-Policy`.
 9. Static files: `/` serves the dashboard (`index.html`), plus `/app.js` and `/styles.css`. `/favicon.ico` returns `204`. The dashboard is browser-facing; API clients should use `/api/v1/`.
 
@@ -180,7 +180,7 @@ Liveness of the server itself.
 }
 ```
 
-Errors: none expected.
+Errors: none expected. This route stays open even when token auth (`server.auth_token_env`) is enabled; it is the only `/api/*` route that does.
 
 ### GET /api/v1/overview
 
@@ -392,11 +392,15 @@ data: {"generated_at":"...","status":"nominal","summary":{},"nodes":[],"endpoint
 : ping
 ```
 
-Errors: `403 {"error": "forbidden"}` if the client IP is outside `allowed_cidrs`. A HEAD request is not dispatched to the stream handler; it falls through to the normal API path handling.
+Errors: `401 {"error": "unauthorized"}` when token auth is enabled (`server.auth_token_env`) and the request carries no valid token, and `403 {"error": "forbidden"}` if the client IP is outside `allowed_cidrs`. Like all API routes, the stream accepts the token via the Authorization header or `?token=`. A HEAD request is not dispatched to the stream handler; it falls through to the normal API path handling.
 
 ## Collector contract
 
 The node collector (`collector.py`) is a standalone HTTP server with two GET routes. Both are read-only; all other methods return `405 {"error": "method not allowed"}`.
+
+Every response carries `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a strict `Content-Security-Policy` (`default-src 'none'; frame-ancestors 'none'`), including 401, 404 and 405 responses.
+
+Bind address: `--bind` defaults to `127.0.0.1`. `--tailscale` auto-detects the node's Tailscale IPv4 via `tailscale ip -4` and binds to it, falling back to `127.0.0.1` with a warning when Tailscale is not detected; a non-loopback bind without token auth also prints a warning. `--bind` and `--tailscale` are mutually exclusive.
 
 Authentication is optional. Started with `--token-env NAME`, the collector compares the `Authorization: Bearer <token>` header against the value of that environment variable using a constant-time comparison. Missing or wrong header: `401 {"error": "unauthorized"}`. Without `--token-env` (or with an empty or unset variable) auth is disabled.
 
@@ -461,6 +465,10 @@ Field notes for anyone building an alternate collector:
 8. `python collector.py once --node-id NAME` prints one snapshot to stdout and exits; useful for smoke tests without opening a port.
 
 ## Integration guidance
+
+### Token auth
+
+If `server.auth_token_env` is set and its environment variable is non-empty, send `Authorization: Bearer <token>` with every API request (or `?token=<token>` on the SSE stream); requests without it get `401 {"error": "unauthorized"}`. `/api/v1/health` stays open. The examples below omit the header for brevity.
 
 ### Iron-Proxy: pick an endpoint with capacity
 

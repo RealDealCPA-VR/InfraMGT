@@ -7,7 +7,7 @@
   &nbsp;
   <img src="assets/badge-stdlib.svg" alt="Zero third-party dependencies">
   &nbsp;
-  <img src="assets/badge-tests.svg" alt="91 tests passing">
+  <img src="assets/badge-tests.svg" alt="127 tests">
   &nbsp;
   <img src="assets/badge-readonly.svg" alt="Read-only API">
 </p>
@@ -29,15 +29,38 @@ InfraMGT is a lightweight, self-hosted AI infrastructure monitoring dashboard. A
 
 ## ⚡ Get running in 60 seconds
 
-1. On each compute node, start a collector bound to its Tailscale IP:
+1. Zero config on one machine. Run:
 
    ```bash
-   python collector.py serve --bind <tailscale-ip> --port 8788 --node-id workstation
+   python -m inframgt --init
+   python -m inframgt
    ```
 
-   Add `--token-env INFRAMGT_NODE_TOKEN` to require a bearer token read from that environment variable (optional).
+   Then open `http://127.0.0.1:8787/`. `--init` probes localhost for known services (the InfraMGT collector, Ollama, vLLM and OpenAI-compatible servers, llama.cpp, LM Studio) and writes a starter `config.json`; it never overwrites an existing file. A server started without a config file also auto-discovers on first start. Set `INFRAMGT_NO_DISCOVERY=1` to disable probing.
 
-2. On the monitoring host, write a minimal `config.json` listing the node and one endpoint:
+2. Validate without starting the server:
+
+   ```bash
+   python -m inframgt --check
+   ```
+
+   `--check` loads the config, runs one poll cycle and prints a plain-text summary: config OK, status, nodes online, endpoints healthy, models and last errors.
+
+3. Tailscale across machines. On each compute node, start a collector:
+
+   ```bash
+   python collector.py serve --tailscale --port 8788 --node-id workstation --token-env INFRAMGT_NODE_TOKEN
+   ```
+
+   `--tailscale` binds the collector to the node's Tailscale IPv4, auto-detected via `tailscale ip -4`; without it the collector binds to `127.0.0.1`. `--token-env` requires a bearer token read from that environment variable (optional).
+
+4. On the monitoring host, bind the server to its Tailscale IP and list the remote node in `config.json`:
+
+   ```bash
+   python -m inframgt --init --tailscale
+   ```
+
+   `--init --tailscale` sets `server.host` to the detected Tailscale IPv4 and fails if Tailscale is not detected; on an already-initialized host, pass `--tailscale` on the normal run instead. The minimal config for the remote node:
 
    ```json
    {
@@ -50,15 +73,7 @@ InfraMGT is a lightweight, self-hosted AI infrastructure monitoring dashboard. A
    }
    ```
 
-   Everything else has defaults. Copy `example.config.json` for a fuller setup, or set the `INFRAMGT_CONFIG` environment variable and skip `--config` entirely.
-
-3. Start the server and open the dashboard:
-
-   ```bash
-   python -m inframgt --config config.json
-   ```
-
-   Then open `http://<tailscale-ip>:8787/`. The default config is created and logged if no file exists.
+   Everything else has defaults. Copy `example.config.json` for a fuller setup, or set the `INFRAMGT_CONFIG` environment variable and skip `--config` entirely. Then open `http://<tailscale-ip>:8787/`.
 
 ## 🖥️ What it looks like
 
@@ -88,7 +103,7 @@ Two roles, one process each. A node is a physical machine running `collector.py`
 
 1. The node collector serves hardware telemetry over HTTP on port 8788. It reports aggregate CPU, memory, disk and GPU counters only. It never reads user files, prompts, process arguments or secrets.
 2. The central server polls collectors and inference engines, persists samples to SQLite, and serves the JSON API, the SSE stream and the static dashboard on port 8787.
-3. The browser opens the dashboard over Tailscale. The collector binds to `127.0.0.1` by default and must be given a Tailscale IP explicitly.
+3. The browser opens the dashboard over Tailscale. The collector binds to `127.0.0.1` by default; `--tailscale` auto-detects the node's Tailscale IPv4 with `tailscale ip -4` and falls back to `127.0.0.1` with a warning when Tailscale is missing. `--tailscale` and `--bind` are mutually exclusive.
 
 ## 📡 What it monitors
 
@@ -151,6 +166,8 @@ See `API.md` for the full contract, response shapes and integration examples for
 | `server.host` | `127.0.0.1` | Bind address. Use your Tailscale IP for network access. |
 | `server.port` | `8787` | Bind port. |
 | `server.allowed_cidrs` | `[]` | Empty allows all clients. Example: `["100.64.0.0/10"]` for Tailscale. Non-matching clients get 403. |
+| `server.auto_discover` | `true` | Probe localhost ports (collector 8788, Ollama 11434, vLLM and OpenAI-compatible 8000/8001, llama.cpp 8080, LM Studio 1234) and add discovered nodes and endpoints when the config has none. When a new config file is created, discovered entries are written to it; duplicate discovered endpoint ids get a `-<port>` suffix. Set `INFRAMGT_NO_DISCOVERY=1` to disable probing. |
+| `server.auth_token_env` | `""` | The NAME of an environment variable holding an optional bearer token. When set and non-empty, all `/api/*` routes except `/api/v1/health` require `Authorization: Bearer <token>` or `?token=<token>`. Static files stay open. |
 | `poll.interval_s` | `10` | Seconds between poll cycles. Minimum 0.1. |
 | `poll.timeout_s` | `4` | Per-request timeout in seconds. Minimum 0.1. |
 | `history.enabled` | `true` | Set to false, or run with `--no-history`, to disable. |
@@ -163,19 +180,20 @@ See `API.md` for the full contract, response shapes and integration examples for
 
 Engine values: `auto`, `omlx`, `mlx`, `tensorfold`, `vllm`, `ollama`, `llamacpp`, `openai`. Unknown engine values are treated as `auto` with a warning.
 
-Server flags: `--config PATH` sets the config file (resolution order without it: `INFRAMGT_CONFIG`, then `./config.json`; a missing file is created with defaults and logged). `--host` and `--port` override `server.host` and `server.port`. `--no-history` disables the history database for this run. `--version` prints the version.
+Server flags: `--config PATH` sets the config file (resolution order without it: `INFRAMGT_CONFIG`, then `./config.json`; a missing file is created with defaults and logged). `--host` and `--port` override `server.host` and `server.port`. `--no-history` disables the history database for this run. `--init` writes a starter config seeded by auto-discovery and exits; it never overwrites an existing file (it prints `config already exists at <path>`), and `--init --tailscale` sets `server.host` to the detected Tailscale IPv4, failing with exit code 1 when Tailscale is missing. `--tailscale` binds a normal run to the detected Tailscale IPv4 and exits with `Tailscale not detected: install Tailscale or pass --host` when Tailscale is missing. `--check` validates the config, runs one poll cycle and prints a plain-text summary (config OK, status, nodes and endpoints online/healthy, models, errors) without starting the server. `--version` prints the version.
 
 Secrets: `token_env` and `api_key_env` are environment variable NAMES, never stored secret values. Values are resolved at poll time and sent only to the configured origin. `GET /api/v1/config` returns a sanitized copy: internal keys and literal-secret keys are stripped, environment variable names are kept.
 
 ## 🔒 Privacy, security and read-only guarantee
 
 1. The server accepts GET and HEAD only. POST, PUT, DELETE, PATCH and OPTIONS return 405 `{"error": "read-only"}`.
-2. There is no API auth on the server. Access control is network-level: Tailscale plus the optional `allowed_cidrs` list. Non-matching clients get 403 `{"error": "forbidden"}`.
+2. Access control is network-level by default: Tailscale plus the optional `allowed_cidrs` list. Non-matching clients get 403 `{"error": "forbidden"}`. An optional application-layer bearer token can be enabled with `server.auth_token_env` (the NAME of an environment variable holding the token): when set and non-empty, all `/api/*` routes except `/api/v1/health` require `Authorization: Bearer <token>` or `?token=<token>` and anything else gets 401 `{"error": "unauthorized"}`. Static dashboard files stay open. The dashboard reads `?token=...` from its URL once, stores it in `sessionStorage`, strips it from the URL, and sends the header on API fetches and `?token=` on the SSE stream; a 401 shows a banner explaining to open the dashboard with `?token=YOUR_TOKEN`.
 3. Nothing user-facing is collected. No prompts, responses, API keys or token values are ever stored, logged or returned. Error strings are scrubbed of credentials and URLs.
 4. Tokens and API keys are read from the environment by name at poll time and sent only as a Bearer header to the configured origin.
 5. Static responses carry a strict CSP plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. API responses are `Cache-Control: no-store`.
 6. Bind the server and the collector to Tailscale IPs, or put a firewall in front. Never expose either to the public internet.
 7. The collector reports aggregate hardware counters only.
+8. The collector sends `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` and a strict CSP on every response, and prints a warning when it binds a non-loopback address without token auth.
 
 ## 🗄️ History
 
@@ -195,7 +213,7 @@ See `deploy/README.md` for Linux systemd, Windows Task Scheduler, macOS launchd 
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-All 91 tests pass: collector, adapters, backend and integration suites. The individual suites run directly: `python tests/test_collector.py -v`, `python tests/test_adapters.py -v`, `python tests/test_backend.py -v`, `python tests/test_integration.py -v`. Frontend syntax check: `node --check web/app.js`. Tests bind to loopback only and never touch the network beyond 127.0.0.1.
+127 tests: collector, adapters, backend and integration suites. The only conditional skip is a stub-collector smoke test that is skipped when local port 8788 is already in use. The individual suites run directly: `python tests/test_collector.py -v`, `python tests/test_adapters.py -v`, `python tests/test_backend.py -v`, `python tests/test_integration.py -v`. Frontend syntax check: `node --check web/app.js`. Tests bind to loopback only and never touch the network beyond 127.0.0.1.
 
 ## 📁 Project layout
 
@@ -242,5 +260,5 @@ Design decisions:
 2. Ollama and MLX expose no request or token metrics, so `requests.*` and `tokens.*` stay unavailable there.
 3. TensorFold and oMLX metric names are best-effort and may change between versions.
 4. No live engines ran on the development machine; adapter paths were verified against mocks and fixtures.
-5. The collector binds to 127.0.0.1 by default and must be given a Tailscale IP explicitly.
-6. There is no application-layer auth; access control is Tailscale membership plus the optional `allowed_cidrs` list.
+5. The collector binds to 127.0.0.1 by default; use `--tailscale` (auto-detected via `tailscale ip -4`) or an explicit `--bind` for network access.
+6. Application-layer auth is optional. By default access control is Tailscale membership plus the optional `allowed_cidrs` list; set `server.auth_token_env` to require a bearer token on API routes (`/api/v1/health` and static files stay open).

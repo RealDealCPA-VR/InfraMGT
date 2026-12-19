@@ -4,8 +4,11 @@ Runnable with: python tests/test_backend.py -v
 Uses injected adapter_fetch so it passes even before inframgt/adapters.py exists.
 """
 
+import contextlib
+import io
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -18,6 +21,9 @@ from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from inframgt import __main__ as inframgt_main
+from inframgt import config as config_mod
+from inframgt import server as server_mod
 from inframgt.config import load_config, sanitized_config
 from inframgt.models import normalize_endpoint_quality
 from inframgt.poller import Poller, build_overview
@@ -119,6 +125,14 @@ def fake_adapter_fetch(endpoint, timeout):
 # ---------------------------------------------------------------------------
 
 class TestConfig(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["INFRAMGT_NO_DISCOVERY"] = "1"
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+
     def test_defaults_created_when_missing(self):
         with TemporaryDirectory() as tmp:
             p = Path(tmp) / "newconfig.json"
@@ -578,6 +592,12 @@ class TestBackend(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestAllowedCidrs(unittest.TestCase):
+    def setUp(self):
+        os.environ["INFRAMGT_NO_DISCOVERY"] = "1"
+
+    def tearDown(self):
+        os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+
     def test_cidr_filter_forbidden_then_empty_allows(self):
         with TemporaryDirectory() as tmp:
             config = {
@@ -609,6 +629,489 @@ class TestAllowedCidrs(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 store.close()
+
+
+# ---------------------------------------------------------------------------
+# Auto-discovery (probe_local / apply_auto_discovery / load_config wiring)
+# ---------------------------------------------------------------------------
+
+DISCOVERY_FAKE = {
+    "nodes": [{"id": "local", "name": "Local node", "url": "http://127.0.0.1:8788",
+               "token_env": "", "role": "local"}],
+    "endpoints": [{"id": "ollama-local", "name": "Ollama (local)", "engine": "ollama",
+                   "base_url": "http://127.0.0.1:11434", "api_key_env": "",
+                   "nodes": ["local"]}],
+}
+
+
+class DiscoveryStubHandler(BaseHTTPRequestHandler):
+    """Serves one collector snapshot for the probe_local test."""
+
+    def do_GET(self):
+        if self.path != "/v1/snapshot":
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        body = json.dumps(MOCK_SNAPSHOT).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class TestAutoDiscovery(unittest.TestCase):
+    """All tests here pop INFRAMGT_NO_DISCOVERY and restore prior state."""
+
+    def setUp(self):
+        self._prior = os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+
+    def tearDown(self):
+        if self._prior is not None:
+            os.environ["INFRAMGT_NO_DISCOVERY"] = self._prior
+
+    def _restore_probe_local(self, test):
+        test.addCleanup(setattr, config_mod, "probe_local", config_mod.probe_local)
+
+    # -- apply_auto_discovery --------------------------------------------------
+    def test_apply_adds_nodes_and_endpoints_when_empty(self):
+        cfg = {"server": {"auto_discover": True}, "nodes": [], "endpoints": []}
+        counts = config_mod.apply_auto_discovery(cfg, DISCOVERY_FAKE)
+        self.assertEqual(counts, {"nodes": 1, "endpoints": 1})
+        self.assertEqual(cfg["nodes"], [{"id": "local", "name": "Local node",
+                                         "url": "http://127.0.0.1:8788",
+                                         "token_env": "", "role": "local"}])
+        self.assertEqual(cfg["endpoints"], [{"id": "ollama-local",
+                                             "name": "Ollama (local)",
+                                             "engine": "ollama",
+                                             "base_url": "http://127.0.0.1:11434",
+                                             "api_key_env": "", "nodes": ["local"]}])
+
+    def test_apply_skips_when_existing_entries_present(self):
+        cfg = {"server": {"auto_discover": True},
+               "nodes": [{"id": "mine", "url": "http://10.0.0.1:8788"}],
+               "endpoints": []}
+        counts = config_mod.apply_auto_discovery(cfg, DISCOVERY_FAKE)
+        self.assertEqual(counts, {"nodes": 0, "endpoints": 0})
+        self.assertEqual([n["id"] for n in cfg["nodes"]], ["mine"])
+        self.assertEqual(cfg["endpoints"], [])
+
+    def test_apply_skips_when_auto_discover_false(self):
+        cfg = {"server": {"auto_discover": False}, "nodes": [], "endpoints": []}
+        counts = config_mod.apply_auto_discovery(cfg, DISCOVERY_FAKE)
+        self.assertEqual(counts, {"nodes": 0, "endpoints": 0})
+        self.assertEqual(cfg["nodes"], [])
+        self.assertEqual(cfg["endpoints"], [])
+
+    def test_apply_dedupes_by_id_and_url(self):
+        cfg = {"server": {"auto_discover": True}, "nodes": [], "endpoints": []}
+        dup = {
+            "nodes": [{"id": "local", "url": "http://127.0.0.1:8788"},          # same id
+                      {"id": "other", "url": "http://127.0.0.1:8788"}],          # same url
+            "endpoints": [{"id": "ollama-local", "base_url": "http://127.0.0.1:11434"},
+                          {"id": "vllm-local", "base_url": "http://127.0.0.1:8000"},
+                          {"id": "vllm-local", "base_url": "http://127.0.0.1:9999"},  # same id
+                          {"id": "dup-url", "base_url": "http://127.0.0.1:8000"}],    # same url
+        }
+        counts = config_mod.apply_auto_discovery(cfg, dup)
+        # "other" duplicates the url of the just-added "local" node; the third
+        # endpoint duplicates vllm-local's id and the fourth duplicates its url.
+        self.assertEqual(counts, {"nodes": 1, "endpoints": 2})
+        self.assertEqual([n["id"] for n in cfg["nodes"]], ["local"])
+        self.assertEqual([e["id"] for e in cfg["endpoints"]], ["ollama-local", "vllm-local"])
+
+    def test_apply_does_not_touch_other_sections(self):
+        cfg = {"server": {"auto_discover": True, "host": "127.0.0.1", "port": 8787},
+               "poll": {"interval_s": 10, "timeout_s": 4},
+               "nodes": [], "endpoints": [], "_config_path": "/x/c.json"}
+        snapshot = {"server": dict(cfg["server"]), "poll": dict(cfg["poll"]),
+                    "_config_path": cfg["_config_path"]}
+        config_mod.apply_auto_discovery(cfg, DISCOVERY_FAKE)
+        self.assertEqual(cfg["server"], snapshot["server"])
+        self.assertEqual(cfg["poll"], snapshot["poll"])
+        self.assertEqual(cfg["_config_path"], snapshot["_config_path"])
+
+    # -- probe_local ------------------------------------------------------------
+    def test_probe_local_finds_stub_collector(self):
+        try:
+            srv = ThreadingHTTPServer(("127.0.0.1", 8788), DiscoveryStubHandler)
+        except OSError:
+            self.skipTest("port 8788 already in use")
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            found = config_mod.probe_local(http_timeout=1.0, ports=[8788])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        self.assertEqual(found["nodes"], [{"id": "local", "name": "Local node",
+                                           "url": "http://127.0.0.1:8788",
+                                           "token_env": "", "role": "local"}])
+        self.assertEqual(found["endpoints"], [])
+        # The default port set must never crash, even with nothing listening.
+        config_mod.probe_local(http_timeout=0.2)
+
+    def test_probe_local_ports_none_uses_defaults(self):
+        # ports=None must fall back to DEFAULT_PROBE_PORTS without raising.
+        found = config_mod.probe_local(http_timeout=0.2, ports=None)
+        self.assertIn("nodes", found)
+        self.assertIn("endpoints", found)
+
+    def test_probe_local_renames_duplicate_ids(self):
+        def fake_probe_one(port, timeout):
+            return (None, {"id": "openai-local", "name": "OpenAI-compatible (local)",
+                           "engine": "auto", "base_url": "http://127.0.0.1:%d" % port,
+                           "api_key_env": ""})
+        self.addCleanup(setattr, config_mod, "_probe_one", config_mod._probe_one)
+        config_mod._probe_one = fake_probe_one
+        found = config_mod.probe_local(http_timeout=0.1, ports=[8000, 8001])
+        self.assertEqual([e["id"] for e in found["endpoints"]],
+                         ["openai-local", "openai-local-8001"])
+        # First occurrence keeps its name; the rename mentions the port.
+        self.assertEqual(found["endpoints"][0]["name"], "OpenAI-compatible (local)")
+        self.assertEqual(found["endpoints"][1]["name"],
+                         "OpenAI-compatible (local) (port 8001)")
+
+    def test_probe_local_binds_endpoint_to_local_node(self):
+        # Collector detection without a real socket: _probe_one is patched, so
+        # this runs even when port 8788 is busy. The skipped stub-collector
+        # test above is then just a smoke test.
+        def fake_probe_one(port, timeout):
+            if port == 8788:
+                return ({"id": "local", "name": "Local node",
+                         "url": "http://127.0.0.1:8788",
+                         "token_env": "", "role": "local"}, None)
+            if port == 11434:
+                return (None, {"id": "ollama-local", "name": "Ollama (local)",
+                               "engine": "ollama",
+                               "base_url": "http://127.0.0.1:11434",
+                               "api_key_env": ""})
+            return (None, None)
+
+        self.addCleanup(setattr, config_mod, "_probe_one", config_mod._probe_one)
+        config_mod._probe_one = fake_probe_one
+        found = config_mod.probe_local(http_timeout=0.1, ports=[8788, 11434])
+        self.assertEqual([n["id"] for n in found["nodes"]], ["local"])
+        self.assertEqual(len(found["endpoints"]), 1)
+        self.assertEqual(found["endpoints"][0]["id"], "ollama-local")
+        # The endpoint is bound to the node discovered from the collector.
+        self.assertEqual(found["endpoints"][0]["nodes"], ["local"])
+
+    # -- load_config wiring -------------------------------------------------------
+    def test_load_config_uses_probe_local_when_env_unset(self):
+        fake = {"nodes": [], "endpoints": [{"id": "ollama-local",
+                                            "base_url": "http://127.0.0.1:11434",
+                                            "engine": "ollama", "nodes": []}]}
+        calls = []
+
+        def fake_probe(http_timeout=0.4, ports=None):
+            calls.append((http_timeout, ports))
+            return json.loads(json.dumps(fake))
+
+        self._restore_probe_local(self)
+        config_mod.probe_local = fake_probe
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "c.json"
+            cfg = load_config(str(p))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0], (0.4, None))
+        self.assertEqual([e["id"] for e in cfg["endpoints"]], ["ollama-local"])
+        self.assertEqual(cfg["nodes"], [])
+
+    def test_load_config_writes_discovery_to_new_file(self):
+        self._restore_probe_local(self)
+        config_mod.probe_local = lambda http_timeout=0.4, ports=None: json.loads(
+            json.dumps(DISCOVERY_FAKE))
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "new" / "c.json"
+            cfg = load_config(str(p))
+            self.assertTrue(p.exists())
+            written = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual([n["id"] for n in written["nodes"]], ["local"])
+            self.assertEqual([e["id"] for e in written["endpoints"]], ["ollama-local"])
+            self.assertNotIn("_config_path", written)
+            self.assertEqual(written["server"]["port"], 8787)
+            # In-memory dict and file agree on the discovered entries.
+            self.assertEqual([e["id"] for e in cfg["endpoints"]], ["ollama-local"])
+
+    def test_load_config_does_not_rewrite_existing_file(self):
+        self._restore_probe_local(self)
+        config_mod.probe_local = lambda http_timeout=0.4, ports=None: json.loads(
+            json.dumps(DISCOVERY_FAKE))
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "c.json"
+            original = "{}"
+            p.write_text(original, encoding="utf-8")
+            before = p.stat().st_mtime_ns
+            cfg = load_config(str(p))
+            self.assertEqual(p.read_text(encoding="utf-8"), original)
+            self.assertEqual(p.stat().st_mtime_ns, before)
+            # Discovery still applies in memory; the file is left alone.
+            self.assertEqual([e["id"] for e in cfg["endpoints"]], ["ollama-local"])
+
+    def test_load_config_skips_probe_when_env_set(self):
+        calls = []
+
+        def fake_probe(http_timeout=0.4, ports=None):
+            calls.append((http_timeout, ports))
+            return json.loads(json.dumps(DISCOVERY_FAKE))
+
+        self._restore_probe_local(self)
+        config_mod.probe_local = fake_probe
+        os.environ["INFRAMGT_NO_DISCOVERY"] = "1"
+        try:
+            with TemporaryDirectory() as tmp:
+                p = Path(tmp) / "c.json"
+                cfg = load_config(str(p))
+        finally:
+            os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+        self.assertEqual(calls, [])
+        self.assertEqual(cfg["nodes"], [])
+        self.assertEqual(cfg["endpoints"], [])
+
+
+# ---------------------------------------------------------------------------
+# Token auth (server.auth_token_env)
+# ---------------------------------------------------------------------------
+
+class TestTokenAuth(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        os.environ["INFRAMGT_NO_DISCOVERY"] = "1"
+        os.environ["TEST_AUTH_TOKEN"] = "s3cret"
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+        os.environ.pop("TEST_AUTH_TOKEN", None)
+
+    def _make_server(self, auth_token_env=""):
+        with TemporaryDirectory() as tmp:
+            config = {
+                "server": {"host": "127.0.0.1", "port": 8787, "allowed_cidrs": [],
+                           "auth_token_env": auth_token_env},
+                "poll": {"interval_s": 1, "timeout_s": 2},
+                "history": {"enabled": False},
+                "nodes": [],
+                "endpoints": [],
+            }
+            p = Path(tmp) / "c.json"
+            p.write_text(json.dumps(config))
+            config = load_config(str(p))
+            store = HistoryStore(config["history"]["db_path"], enabled=False)
+            poller = Poller(config, store, adapter_fetch=fake_adapter_fetch)
+            server = create_server(config, poller, store, host="127.0.0.1", port=0)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            self.addCleanup(store.close)
+            return port
+
+    def _fetch(self, port, path, headers=None):
+        kwargs = {"headers": headers} if headers else {}
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), **kwargs)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8")
+            try:
+                return e.code, json.loads(body)
+            except ValueError:
+                return e.code, body
+
+    def test_token_required_returns_401_without_header(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/overview")
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_token_bearer_header_allows(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/overview",
+                                   headers={"Authorization": "Bearer s3cret"})
+        self.assertEqual(status, 200)
+        self.assertIn("nodes", body)
+
+    def test_token_query_param_allows(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/overview?token=s3cret")
+        self.assertEqual(status, 200)
+        self.assertIn("nodes", body)
+
+    def test_health_stays_open(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ok")
+
+    def test_empty_auth_token_env_allows_all(self):
+        port = self._make_server(auth_token_env="")
+        status, body = self._fetch(port, "/api/v1/overview")
+        self.assertEqual(status, 200)
+        self.assertIn("nodes", body)
+
+    def test_wrong_token_returns_401(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/overview",
+                                   headers={"Authorization": "Bearer wrong"})
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_stream_requires_token_returns_401(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        status, body = self._fetch(port, "/api/v1/stream")
+        self.assertEqual(status, 401)
+        self.assertEqual(body, {"error": "unauthorized"})
+
+    def test_stream_allows_bearer_header(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        req = urllib.request.Request(
+            "http://127.0.0.1:%d/api/v1/stream" % port,
+            headers={"Authorization": "Bearer s3cret"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.headers.get("Content-Type", "").startswith("text/event-stream"))
+            chunk = resp.read(128)
+        self.assertIn(b"event: state", chunk)
+
+    def test_stream_allows_query_token(self):
+        port = self._make_server(auth_token_env="TEST_AUTH_TOKEN")
+        url = "http://127.0.0.1:%d/api/v1/stream?token=s3cret" % port
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(resp.headers.get("Content-Type", "").startswith("text/event-stream"))
+            chunk = resp.read(128)
+        self.assertIn(b"event: state", chunk)
+
+
+# ---------------------------------------------------------------------------
+# CLI flags (--init / --tailscale / --check)
+# ---------------------------------------------------------------------------
+
+class TestCliFlags(unittest.TestCase):
+    """Unit tests for inframgt.__main__ flags. No HTTP server is started.
+
+    INFRAMGT_NO_DISCOVERY is unset for --init (so probe_local runs and can
+    be monkeypatched) and set for --tailscale/--check (so load_config does
+    not probe the machine)."""
+
+    def setUp(self):
+        self._prior = os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+
+    def tearDown(self):
+        os.environ.pop("INFRAMGT_NO_DISCOVERY", None)
+        if self._prior is not None:
+            os.environ["INFRAMGT_NO_DISCOVERY"] = self._prior
+
+    def _write_empty_config(self, tmp):
+        """Minimal valid config file (no nodes, no endpoints)."""
+        p = Path(tmp) / "c.json"
+        cfg = {
+            "server": {"host": "127.0.0.1", "port": 8787, "allowed_cidrs": []},
+            "poll": {"interval_s": 10, "timeout_s": 4},
+            "history": {"enabled": False, "db_path": str(Path(tmp) / "h.db")},
+            "nodes": [],
+            "endpoints": [],
+        }
+        p.write_text(json.dumps(cfg))
+        return str(p)
+
+    # -- init -----------------------------------------------------------------
+    def test_init_writes_fake_node_and_endpoint(self):
+        fake = {"nodes": [{"id": "local", "name": "Local node",
+                           "url": "http://127.0.0.1:8788", "token_env": "",
+                           "role": "local"}],
+                "endpoints": [{"id": "ollama-local", "name": "Ollama (local)",
+                               "engine": "ollama", "base_url": "http://127.0.0.1:11434",
+                               "api_key_env": "", "nodes": ["local"]}]}
+        self.addCleanup(setattr, config_mod, "probe_local", config_mod.probe_local)
+        config_mod.probe_local = lambda http_timeout=0.4, ports=None: json.loads(json.dumps(fake))
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "starter.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inframgt_main.main(["--init", "--config", str(p)])
+            self.assertEqual(rc, 0)
+            written = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual([n["id"] for n in written["nodes"]], ["local"])
+            self.assertEqual([e["id"] for e in written["endpoints"]], ["ollama-local"])
+            self.assertIn("wrote starter config", out.getvalue())
+
+    def test_init_existing_file_prints_already_exists(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "starter.json"
+            p.write_text("{}")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inframgt_main.main(["--init", "--config", str(p)])
+            self.assertEqual(rc, 0)
+            self.assertIn("config already exists at", out.getvalue())
+            self.assertEqual(p.read_text(encoding="utf-8"), "{}")
+
+    # -- tailscale -------------------------------------------------------------
+    def test_init_tailscale_sets_host(self):
+        self.addCleanup(setattr, config_mod, "tailscale_ip", config_mod.tailscale_ip)
+        self.addCleanup(setattr, config_mod, "probe_local", config_mod.probe_local)
+        config_mod.tailscale_ip = lambda: "100.64.0.10"
+        config_mod.probe_local = lambda http_timeout=0.4, ports=None: {"nodes": [],
+                                                                      "endpoints": []}
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ts.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inframgt_main.main(["--init", "--tailscale", "--config", str(p)])
+            self.assertEqual(rc, 0)
+            written = json.loads(p.read_text(encoding="utf-8"))
+            self.assertEqual(written["server"]["host"], "100.64.0.10")
+
+    def test_init_tailscale_missing_returns_1_and_writes_nothing(self):
+        self.addCleanup(setattr, config_mod, "tailscale_ip", config_mod.tailscale_ip)
+        config_mod.tailscale_ip = lambda: None
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "ts.json"
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inframgt_main.main(["--init", "--tailscale", "--config", str(p)])
+            self.assertEqual(rc, 1)
+            self.assertFalse(p.exists())
+            self.assertIn("Tailscale not detected", out.getvalue())
+
+    def test_tailscale_missing_exits(self):
+        self.addCleanup(setattr, config_mod, "tailscale_ip", config_mod.tailscale_ip)
+        config_mod.tailscale_ip = lambda: None
+        with TemporaryDirectory() as tmp:
+            path = self._write_empty_config(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+                inframgt_main.main(["--tailscale", "--config", path])
+            self.assertEqual(cm.exception.code, 1)
+            self.assertIn("Tailscale not detected", out.getvalue())
+
+    # -- check ------------------------------------------------------------------
+    def test_check_empty_config_no_server(self):
+        created = []
+        self.addCleanup(setattr, server_mod, "create_server", server_mod.create_server)
+        def fail(*a, **kw):
+            created.append(a)
+            raise AssertionError("create_server must not be called for --check")
+        server_mod.create_server = fail
+        with TemporaryDirectory() as tmp:
+            path = self._write_empty_config(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = inframgt_main.main(["--check", "--config", path])
+            text = out.getvalue()
+        self.assertEqual(created, [])
+        self.assertEqual(rc, 0)
+        self.assertIn("config OK", text)
+        self.assertIn("nodes: 0/0 online", text)
+        self.assertIn("endpoints: 0/0 healthy", text)
+        self.assertIn("errors: none", text)
 
 
 if __name__ == "__main__":
