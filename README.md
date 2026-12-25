@@ -7,7 +7,7 @@
   &nbsp;
   <img src="assets/badge-stdlib.svg" alt="Zero third-party dependencies">
   &nbsp;
-  <img src="assets/badge-tests.svg" alt="263 tests">
+  <img src="assets/badge-tests.svg" alt="266 tests">
   &nbsp;
   <img src="assets/badge-readonly.svg" alt="Read-only API">
 </p>
@@ -251,10 +251,10 @@ See [deploy/README.md](deploy/README.md) for complete setup guides across platfo
 
 ## Testing
 
-**263 automated tests** (240 Python + 23 Node), 0 skipped, 0 `ResourceWarning`s. Tests bind to loopback only and never touch the network beyond `127.0.0.1`.
+**266 automated tests** (243 Python + 23 Node), 0 skipped, 0 `ResourceWarning`s. Tests bind to loopback only and never touch the network beyond `127.0.0.1`.
 
 ```bash
-# Python suite (240 tests: collector 82, adapters 47, backend 93, integration 18)
+# Python suite (243 tests: collector 82, adapters 50, backend 93, integration 18)
 python -W error::ResourceWarning -m unittest discover -s tests -v
 # or with pytest:
 python -m pytest -v -p no:cacheprovider -W default

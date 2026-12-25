@@ -15,7 +15,9 @@ import sys
 import threading
 import time
 import unittest
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -564,6 +566,195 @@ class TestLlamaCppAdapter(AdapterTestBase):
         self.assertNotIn("/health", _paths(served))
         self.assertNotIn("/metrics", _paths(served))
         self.assertLess(elapsed, 1.0)
+
+    def test_can_probe_rejects_remaining_budget_below_min_probe_timeout(self):
+        clock = [1000.0]
+        with mock.patch.object(adapters.time, "monotonic", side_effect=lambda: clock[0]):
+            deadline = adapters._Deadline(1.0)
+            session = adapters._Session()
+            session.data["http://127.0.0.1:8080/props"] = LLAMACPP_PROPS
+
+            # Remaining 0.10s (> 0.05s): uncached probe allowed without clamping overrun.
+            clock[0] = 1000.90
+            self.assertTrue(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/slots"))
+            self.assertAlmostEqual(adapters._probe_timeout(deadline), 0.10, places=6)
+
+            # Remaining exactly 0.05s (== _MIN_PROBE_TIMEOUT_S): rejected.
+            clock[0] = 1000.95
+            self.assertFalse(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/slots"))
+
+            # Remaining 0.005s (< 0.05s, e.g. early OS timer wakeup): deadline.expired()
+            # is still False, yet _can_probe MUST return False so _probe_timeout never
+            # clamps 0.005s up to 0.05s and overruns deadline.end.
+            clock[0] = 1000.995
+            self.assertFalse(deadline.expired())
+            self.assertTrue(deadline.expired(min_remaining=adapters._MIN_PROBE_TIMEOUT_S))
+            self.assertFalse(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/slots"))
+            # Cached session hits remain allowed regardless of remaining budget.
+            self.assertTrue(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/props"))
+
+            # Explicit exhaustion forces remaining == 0.0 and rejects uncached probes
+            # even with ample wall-clock time left, while preserving cached hits.
+            clock[0] = 1000.20
+            deadline.exhaust()
+            self.assertEqual(deadline.remaining(), 0.0)
+            self.assertEqual(deadline.remaining(cap=2.0), 0.0)
+            self.assertTrue(deadline.expired())
+            self.assertFalse(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/slots"))
+            self.assertTrue(adapters._can_probe(deadline, session, "http://127.0.0.1:8080/props"))
+
+    def test_llamacpp_early_wakeup_timeout_exhausts_deadline_and_skips_probes(self):
+        # Simulate an OS early wakeup where /props raises a timeout while
+        # > 0.05s still remains on the 4.0s budget: the uncapped timeout must
+        # exhaust the deadline and skip /slots, /health, and /metrics.
+        timeout_errors = (
+            TimeoutError("timed out"),
+            urllib.error.URLError(TimeoutError("timed out")),
+            urllib.error.URLError("The read operation timed out"),
+        )
+        for err in timeout_errors:
+            with self.subTest(error=repr(err)):
+                probed = []
+
+                def fake_get(url, headers=None, timeout=4.0, **_kw):
+                    path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+                    probed.append(path)
+                    if path == "/v1/models":
+                        return 200, json.dumps(LLAMACPP_MODELS).encode("utf-8")
+                    if path == "/props":
+                        raise err
+                    return 200, b"{}"
+
+                with mock.patch.object(adapters, "safe_http_get", side_effect=fake_get):
+                    result = adapters.fetch_snapshot(
+                        _endpoint("http://127.0.0.1:8080", engine="llamacpp"), 4.0
+                    )
+                self.assertTrue(result["reachable"])
+                self.assertEqual(probed, ["/v1/models", "/props"])
+                self.assertNotIn("/slots", probed)
+                self.assertNotIn("/health", probed)
+                self.assertNotIn("/metrics", probed)
+
+        # Non-timeout errors (e.g. HTTP 404 or 504) must NOT exhaust the deadline.
+        probed_404 = []
+
+        def fake_get_404(url, headers=None, timeout=4.0, **_kw):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            probed_404.append(path)
+            if path == "/v1/models":
+                return 200, json.dumps(LLAMACPP_MODELS).encode("utf-8")
+            if path == "/props":
+                raise adapters.HttpStatusError(404, reason="Not Found")
+            if path == "/slots":
+                return 200, json.dumps(LLAMACPP_SLOTS).encode("utf-8")
+            if path == "/health":
+                return 200, json.dumps({"status": "ok"}).encode("utf-8")
+            if path == "/metrics":
+                return 200, LLAMACPP_METRICS.encode("utf-8")
+            raise adapters.HttpStatusError(404)
+
+        with mock.patch.object(adapters, "safe_http_get", side_effect=fake_get_404):
+            result = adapters.fetch_snapshot(
+                _endpoint("http://127.0.0.1:8080", engine="llamacpp"), 4.0
+            )
+        self.assertTrue(result["reachable"])
+        self.assertEqual(probed_404, ["/v1/models", "/props", "/slots", "/health", "/metrics"])
+        self.assertEqual(result["requests"]["active"], 1)
+
+    def test_timeout_exhaustion_across_adapters_capped_probes_and_auto_dispatch(self):
+        # 1. Timeout classification excludes HTTP status errors and non-timeouts.
+        self.assertTrue(adapters._is_timeout_error(TimeoutError()))
+        self.assertTrue(adapters._is_timeout_error(socket.timeout("timed out")))
+        self.assertTrue(adapters._is_timeout_error(urllib.error.URLError(TimeoutError())))
+        self.assertTrue(adapters._is_timeout_error(urllib.error.URLError("read timeout")))
+        self.assertFalse(adapters._is_timeout_error(
+            adapters.HttpStatusError(504, reason="Gateway Timeout")
+        ))
+        self.assertFalse(adapters._is_timeout_error(
+            urllib.error.HTTPError("http://127.0.0.1/x", 504, "Gateway Timeout", None, None)
+        ))
+        self.assertFalse(adapters._is_timeout_error(ConnectionRefusedError("refused")))
+
+        # 2. Ollama skips /api/ps after uncapped /api/version timeout.
+        ollama_probed = []
+
+        def fake_ollama(url, headers=None, timeout=4.0, **_kw):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            ollama_probed.append(path)
+            if path == "/api/tags":
+                return 200, json.dumps(OLLAMA_TAGS).encode("utf-8")
+            if path == "/api/version":
+                raise TimeoutError("timed out")
+            return 200, json.dumps(OLLAMA_PS).encode("utf-8")
+
+        with mock.patch.object(adapters, "safe_http_get", side_effect=fake_ollama):
+            res_ollama = adapters.fetch_snapshot(
+                _endpoint("http://127.0.0.1:11434", engine="ollama"), 4.0
+            )
+        self.assertTrue(res_ollama["reachable"])
+        self.assertEqual(ollama_probed, ["/api/tags", "/api/version"])
+
+        # 3. oMLX skips /v1/models/status, /status, /health after /metrics timeout.
+        omlx_probed = []
+
+        def fake_omlx(url, headers=None, timeout=4.0, **_kw):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            omlx_probed.append(path)
+            if path == "/v1/models":
+                return 200, json.dumps(OPENAI_MODELS).encode("utf-8")
+            if path == "/metrics":
+                raise TimeoutError("timed out")
+            return 200, b"{}"
+
+        with mock.patch.object(adapters, "safe_http_get", side_effect=fake_omlx):
+            res_omlx = adapters.fetch_snapshot(
+                _endpoint("http://127.0.0.1:8000", engine="omlx"), 4.0
+            )
+        self.assertTrue(res_omlx["reachable"])
+        self.assertEqual(omlx_probed, ["/v1/models", "/metrics"])
+
+        # 4. Capped probe timeout in _auto_detect only exhausts when <= 0.05s remains.
+        clock = [2000.0]
+        with mock.patch.object(adapters.time, "monotonic", side_effect=lambda: clock[0]):
+            d_ample = adapters._Deadline(4.0)
+            with mock.patch.object(adapters, "safe_http_get",
+                                   side_effect=TimeoutError("timed out")):
+                clock[0] = 2002.0  # 2.0s remaining (> 0.05s)
+                with self.assertRaises(TimeoutError):
+                    adapters._get_json("http://127.0.0.1:8000/api/tags", None, 2.0,
+                                       deadline=d_ample, capped=True)
+            self.assertFalse(d_ample.expired())
+
+            d_tight = adapters._Deadline(2.02)
+            with mock.patch.object(adapters, "safe_http_get",
+                                   side_effect=TimeoutError("timed out")):
+                clock[0] = 2004.0  # 0.02s remaining (<= 0.05s)
+                with self.assertRaises(TimeoutError):
+                    adapters._get_json("http://127.0.0.1:8000/api/tags", None, 2.0,
+                                       deadline=d_tight, capped=True)
+            self.assertTrue(d_tight.expired())
+            self.assertEqual(d_tight.remaining(), 0.0)
+
+        # 5. fetch_snapshot auto-detect shares its deadline with the dispatched adapter:
+        # when /api/tags consumes all but 0.02s, cached /api/tags is reused and
+        # uncached /api/version and /api/ps are skipped instead of inventing budget.
+        auto_clock = [3000.0]
+        auto_probed = []
+
+        def fake_auto_ollama(url, headers=None, timeout=4.0, **_kw):
+            path = "/" + url.split("://", 1)[1].split("/", 1)[1]
+            auto_probed.append(path)
+            auto_clock[0] = 3000.98  # leaves 0.02s (< 0.05s) of 1.0s budget
+            return 200, json.dumps(OLLAMA_TAGS).encode("utf-8")
+
+        with mock.patch.object(adapters.time, "monotonic", side_effect=lambda: auto_clock[0]), \
+                mock.patch.object(adapters, "safe_http_get", side_effect=fake_auto_ollama):
+            res_auto = adapters.fetch_snapshot(
+                _endpoint("http://127.0.0.1:11434", engine="auto"), 1.0
+            )
+        self.assertTrue(res_auto["reachable"])
+        self.assertEqual(res_auto["detected_engine"], "ollama")
+        self.assertEqual(auto_probed, ["/api/tags"])
 
 
 # ---------------------------------------------------------------------------
