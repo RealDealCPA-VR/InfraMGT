@@ -1360,9 +1360,29 @@ class SnapshotHTTPServer(ThreadingHTTPServer):
     def process_request(self, request, client_address) -> None:
         if not self._conn_sem.acquire(blocking=False):
             # Concurrency limit reached: fail fast with JSON 503 instead of
-            # spawning unbounded threads.
+            # spawning unbounded threads. Follow RFC 7230 Section 6.6 graceful
+            # teardown (bounded header drain -> 503 -> SHUT_WR -> bounded EOF
+            # drain -> close) so closing with unread request bytes in the
+            # kernel receive buffer does not trigger a TCP RST on Windows.
             try:
-                request.settimeout(1.0)
+                req_buf = bytearray()
+                header_deadline = time.monotonic() + 0.3
+                while len(req_buf) < 8192:
+                    remaining = header_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    request.settimeout(min(0.2, remaining))
+                    try:
+                        chunk = request.recv(min(4096, 8192 - len(req_buf)))
+                    except (TimeoutError, socket.timeout):
+                        break
+                    if not chunk:
+                        break
+                    req_buf.extend(chunk)
+                    if b"\r\n\r\n" in req_buf or b"\n\n" in req_buf:
+                        break
+
+                is_head = req_buf.lstrip(b"\r\n").startswith(b"HEAD ")
                 body = b'{"error": "server busy"}'
                 resp = (
                     b"HTTP/1.1 503 Service Unavailable\r\n"
@@ -1374,13 +1394,33 @@ class SnapshotHTTPServer(ThreadingHTTPServer):
                     b"Content-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\n"
                     b"Connection: close\r\n"
                     + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
-                    + body
+                    + (b"" if is_head else body)
                 )
+                request.settimeout(0.5)
                 request.sendall(resp)
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+                drain_deadline = time.monotonic() + 0.25
+                drained = 0
+                while drained < 4096:
+                    remaining = drain_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    request.settimeout(remaining)
+                    try:
+                        chunk = request.recv(min(1024, 4096 - drained))
+                    except (TimeoutError, socket.timeout):
+                        break
+                    if not chunk:
+                        break
+                    drained += len(chunk)
             except OSError:
                 pass
             finally:
-                self.shutdown_request(request)
+                self.close_request(request)
             return
         try:
             super().process_request(request, client_address)
