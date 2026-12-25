@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python-tests:
+    name: Python ${{ matrix.python-version }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify LF line endings and Python syntax
+        shell: python
+        run: |
+          from pathlib import Path
+          import py_compile, sys
+
+          collector_bytes = Path("collector.py").read_bytes()
+          if b"\r\n" in collector_bytes:
+              sys.exit("collector.py must use LF line endings (CRLF breaks POSIX shebang)")
+
+          files = [Path("collector.py")] + sorted(Path("inframgt").glob("*.py")) + sorted(Path("tests").glob("*.py"))
+          for f in files:
+              py_compile.compile(str(f), doraise=True)
+          print(f"Verified LF and syntax for {len(files)} Python files")
+
+      - name: Run Python test suite (zero ResourceWarnings)
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+
+      - name: Smoke test collector CLI
+        run: |
+          python collector.py --version
+          python collector.py once --node-id ci-smoke > /dev/null
+        if: runner.os != 'Windows'
+
+      - name: Smoke test collector CLI (Windows)
+        shell: pwsh
+        run: |
+          python collector.py --version
+          python collector.py once --node-id ci-smoke | Out-Null
+        if: runner.os == 'Windows'
+
+  frontend-tests:
+    name: Frontend syntax and Node tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax check web/app.js
+        run: node --check web/app.js
+
+      - name: Run frontend unit tests
+        run: node --test tests/test_frontend.mjs

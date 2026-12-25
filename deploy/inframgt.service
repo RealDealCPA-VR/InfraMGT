@@ -1,14 +1,22 @@
-# systemd unit: central monitoring server
-# Install: cp inframgt.service /etc/systemd/system/
-# Config is read from /etc/inframgt/config.json. The history database
-# defaults to data/inframgt.db relative to the config file, so the unit
-# grants write access to /etc/inframgt. Alternatively set history.db_path
-# in the config to a path under /var/lib/inframgt and adjust ReadWritePaths.
+# systemd unit: central InfraMGT monitoring server
+# Install:
+#   sudo cp deploy/inframgt.service /etc/systemd/system/
+#   sudo install -d -m 750 -o root -g inframgt /etc/inframgt
+#   sudo cp example.config.json /etc/inframgt/config.json   # edit & set history.db_path=/var/lib/inframgt/inframgt.db
+#   sudo cp deploy/inframgt.env.example /etc/inframgt/inframgt.env
+#   sudo chown root:inframgt /etc/inframgt/config.json /etc/inframgt/inframgt.env
+#   sudo chmod 640 /etc/inframgt/config.json /etc/inframgt/inframgt.env
+#   sudo systemctl daemon-reload && sudo systemctl enable --now inframgt.service
+#
+# Runtime SQLite state lives in /var/lib/inframgt (managed automatically by
+# StateDirectory=inframgt), keeping /etc/inframgt and /opt/inframgt read-only.
+# Append --tailscale to ExecStart if you want the server to bind directly to
+# this host's Tailscale IPv4 address instead of server.host in config.json.
 
 [Unit]
 Description=InfraMGT monitoring server
 Documentation=https://github.com/RealDealCPA-VR/InfraMGT
-After=network-online.target
+After=network-online.target tailscaled.service
 Wants=network-online.target
 
 [Service]
@@ -16,16 +24,26 @@ Type=simple
 User=inframgt
 Group=inframgt
 WorkingDirectory=/opt/inframgt
+StateDirectory=inframgt
+StateDirectoryMode=0750
+EnvironmentFile=-/etc/inframgt/inframgt.env
 ExecStart=/usr/bin/python3 -m inframgt --config /etc/inframgt/config.json
 Restart=on-failure
 RestartSec=5
 
 # Hardening
+UMask=0077
 NoNewPrivileges=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/etc/inframgt
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+ReadOnlyPaths=/etc/inframgt
 
 [Install]
 WantedBy=multi-user.target

@@ -9,17 +9,18 @@ string or None), nodes, timeout_s and detected_engine (a previously
 auto-detected engine id or None). The returned dict has exactly the keys
 the poller normalizes (see inframgt/poller.py).
 
-Safety: only outbound GETs are issued, only to paths under the configured
-base_url origin, and the optional ``Authorization: Bearer`` header is only
-ever sent there. Only model-metadata and metrics endpoints are read; no
+Safety: only outbound GETs are issued, only to http/https URLs under the
+configured base_url origin, redirects are strictly disabled so the optional
+``Authorization: Bearer`` header can never cross origins, and response reads
+are byte-capped. Only model-metadata and metrics endpoints are read; no
 prompt or generated content is requested, stored or logged. API keys never
 appear in error strings or anywhere in the returned snapshot.
 
 Conventions
 -----------
 - kv_cache_usage is stored as a percentage 0..100. Engines that report a
-  0..1 fraction (vLLM's gpu_cache_usage_perc, generic kv_cache_usage
-  gauges, bare utilization ratios) are converted (value * 100).
+  0..1 fraction (vLLM's gpu_cache_usage_perc / kv_cache_usage_perc, generic
+  kv_cache_usage gauges, bare utilization ratios) are converted (value * 100).
 - Token totals are cumulative counters. Per-second rates are taken from
   explicit rate gauges when an engine exposes them (llama.cpp), otherwise
   left null so the poller can estimate them from deltas.
@@ -32,7 +33,8 @@ Engines
 - ollama: native API (/api/version, /api/tags, /api/ps). Ollama exposes no
   request-queue or token metrics, so requests.* and tokens.* stay null.
 - vllm: OpenAI-compatible /v1/models plus the Prometheus /metrics endpoint
-  (vllm:* metric names, summed across label series).
+  (vllm:* metric names; counts summed across label series, ratio/percentage
+  gauges averaged).
 - llamacpp: llama.cpp server: /props, /health, /slots, /v1/models and the
   optional Prometheus /metrics (llamacpp:* or bare metric names).
 - mlx: mlx-lm OpenAI-compatible server; no stats endpoint exists, so the
@@ -47,7 +49,7 @@ Engines
   LocalAI, ...). Only /v1/models is required; /metrics and /health are
   optional probes whose failure is ignored once /v1/models succeeded.
 - auto: signature probes in a fixed order (ollama, vllm, llama.cpp, then
-  OpenAI-compatible with owned_by/id sniffing) within the timeout budget,
+  OpenAI-compatible with owned_by sniffing) within a single timeout budget,
   reusing probe responses, then dispatches to the matching adapter.
 """
 
@@ -57,38 +59,47 @@ import re
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-__all__ = ["fetch_snapshot"]
-
-# Every numeric telemetry path the snapshot carries (matches
-# models.ENDPOINT_METRIC_PATHS plus the two model-metadata paths).
-_QUALITY_PATHS = (
-    "requests.active",
-    "requests.queued",
-    "requests.max_concurrency",
-    "requests.total_completed",
-    "requests.failed",
-    "tokens.prompt_per_sec",
-    "tokens.generation_per_sec",
-    "tokens.total_prompt",
-    "tokens.total_generation",
-    "metrics.gpu_memory_used_bytes",
-    "metrics.gpu_utilization_pct",
-    "metrics.memory_used_bytes",
-    "metrics.kv_cache_usage",
-    "models.quantization",
-    "models.context_length",
+from .models import (
+    ENDPOINT_METRIC_KEYS,
+    ENDPOINT_QUALITY_PATHS,
+    ENDPOINT_REQUEST_KEYS,
+    ENDPOINT_TOKEN_KEYS,
+    num as _num,
 )
 
-_REQUEST_KEYS = ("active", "queued", "max_concurrency", "total_completed", "failed")
-_TOKEN_KEYS = ("prompt_per_sec", "generation_per_sec", "total_prompt", "total_generation")
-_METRIC_KEYS = ("gpu_memory_used_bytes", "gpu_utilization_pct", "memory_used_bytes", "kv_cache_usage")
+__all__ = [
+    "fetch_snapshot",
+    "safe_http_get",
+    "HttpStatusError",
+    "ResponseTooLargeError",
+    "scrub_url",
+    "scrub_text",
+]
+
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap on outbound reads
+
+# Every numeric telemetry path the snapshot carries (derived from models.py).
+_QUALITY_PATHS = ENDPOINT_QUALITY_PATHS
+_REQUEST_KEYS = ENDPOINT_REQUEST_KEYS
+_TOKEN_KEYS = ENDPOINT_TOKEN_KEYS
+_METRIC_KEYS = ENDPOINT_METRIC_KEYS
 _NUMERIC_SECTIONS = ("requests", "tokens", "metrics")
 
+# Ratio / percentage gauge suffixes averaged (not summed) across Prometheus series.
+_RATIO_METRIC_SUFFIXES = (
+    "kv_cache_usage_perc",
+    "gpu_cache_usage_perc",
+    "kv_cache_usage",
+    "gpu_utilization_pct",
+    "gpu_utilization",
+)
+
 # Prometheus suffix tables: (metric-name suffix, snapshot path). Order
-# matters: more specific suffixes first; the first match per metric wins.
+# matters: more specific suffixes first; outer loop over suffixes honors it.
 _VLLM_SUFFIXES = (
     ("num_requests_running", "requests.active"),
     ("num_requests_waiting", "requests.queued"),
@@ -99,6 +110,7 @@ _VLLM_SUFFIXES = (
     ("prompt_tokens_total", "tokens.total_prompt"),
     ("gpu_memory_usage_bytes", "metrics.gpu_memory_used_bytes"),
     ("gpu_memory_used_bytes", "metrics.gpu_memory_used_bytes"),
+    ("kv_cache_usage_perc", "metrics.kv_cache_usage"),
     ("gpu_cache_usage_perc", "metrics.kv_cache_usage"),
 )
 
@@ -139,23 +151,26 @@ _GENERIC_SUFFIXES = (
     ("gpu_memory_used_bytes", "metrics.gpu_memory_used_bytes"),
     ("gpu_memory_usage_bytes", "metrics.gpu_memory_used_bytes"),
     ("gpu_utilization_pct", "metrics.gpu_utilization_pct"),
+    ("gpu_utilization", "metrics.gpu_utilization_pct"),
+    ("kv_cache_usage_perc", "metrics.kv_cache_usage"),
+    ("gpu_cache_usage_perc", "metrics.kv_cache_usage"),
     ("kv_cache_usage", "metrics.kv_cache_usage"),
     ("max_concurrency", "requests.max_concurrency"),
 )
 
+_SENSITIVE_QUERY_WORDS = (
+    "token", "key", "secret", "pass", "pwd", "auth", "bearer", "credential", "sig"
+)
+_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]+@")
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:api[-_]?key|access[-_]?token|auth[-_]?token|refresh[-_]?token|"
+    r"x[-_]?api[-_]?key|token|key|secret|password|passwd|pwd|auth|bearer)=)[^&\s#\"']+"
+)
+
 
 # ---------------------------------------------------------------------------
-# small utilities
+# small utilities & credential scrubbing
 # ---------------------------------------------------------------------------
-
-def _num(value):
-    """Coerce to a finite number, else None. bool and NaN/Inf count as null."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return value if math.isfinite(value) else None
-    return None
-
 
 def _now_iso_z():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -170,17 +185,152 @@ def _to_pct(value):
     return round(value, 2)
 
 
+def _is_sensitive_param(name):
+    low = str(name).lower()
+    return any(word in low for word in _SENSITIVE_QUERY_WORDS)
+
+
+def scrub_url(url):
+    """Return URL with embedded userinfo and sensitive query params redacted.
+
+    Non-string values or URLs without credentials are returned unchanged.
+    """
+    if not isinstance(url, str) or not url:
+        return url
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return _USERINFO_RE.sub(r"\1***@", url)
+    netloc = parts.netloc
+    changed = False
+    if "@" in netloc:
+        _, hostport = netloc.rsplit("@", 1)
+        netloc = "***@" + hostport
+        changed = True
+    query = parts.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        new_pairs = []
+        q_changed = False
+        for k, v in pairs:
+            if _is_sensitive_param(k) and v:
+                new_pairs.append((k, "***"))
+                q_changed = True
+            else:
+                new_pairs.append((k, v))
+        if q_changed:
+            query = urllib.parse.urlencode(new_pairs)
+            changed = True
+    if not changed:
+        return url
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path, query, parts.fragment))
+
+
+def scrub_text(text, secret=None):
+    """Remove credentials, embedded URL userinfo and sensitive query params."""
+    text = str(text)
+    if secret:
+        text = text.replace(str(secret), "***")
+    text = _USERINFO_RE.sub(r"\1***@", text)
+    text = _QUERY_SECRET_RE.sub(r"\1***", text)
+    return text[:300]
+
+
+_scrub = scrub_text
+
+
+# ---------------------------------------------------------------------------
+# Shared outbound HTTP client (GET only, no redirects, http/https, byte-capped)
+# ---------------------------------------------------------------------------
+
+class HttpStatusError(Exception):
+    """Raised for non-2xx HTTP responses after closing the underlying socket."""
+
+    def __init__(self, code, body=b"", reason=""):
+        super().__init__("HTTP %s" % code)
+        self.code = int(code)
+        self.body = body
+        self.reason = reason
+
+
+class ResponseTooLargeError(ValueError):
+    """Raised when an outbound HTTP response exceeds the configured byte cap."""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never follow 3xx redirects so Authorization headers cannot cross origins."""
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+_LOCAL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def safe_http_get(url, headers=None, timeout=4.0, max_bytes=MAX_RESPONSE_BYTES,
+                  bypass_proxy=False, read_error_body=False):
+    """Perform a safe outbound HTTP(S) GET.
+
+    - Only allows http:// and https:// URLs with a non-empty hostname.
+    - Blocks all 3xx redirects (no cross-origin Authorization leakage).
+    - Caps read bytes to ``max_bytes`` (raises ResponseTooLargeError).
+    - Always closes HTTPError responses so no sockets leak.
+    - Optionally bypasses HTTP_PROXY / HTTPS_PROXY for loopback discovery.
+
+    Returns ``(status_code, body_bytes)``.
+    """
+    if not isinstance(url, str) or not url:
+        raise ValueError("invalid URL")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("unsupported URL scheme")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) \
+            or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("invalid timeout")
+
+    req = urllib.request.Request(url, headers=dict(headers or {}), method="GET")
+    opener = _LOCAL_OPENER if bypass_proxy else _OPENER
+    try:
+        with opener.open(req, timeout=float(timeout)) as resp:
+            status = int(getattr(resp, "status", 200))
+            data = resp.read(int(max_bytes) + 1)
+            if len(data) > max_bytes:
+                raise ResponseTooLargeError("response too large")
+            return status, data
+    except urllib.error.HTTPError as e:
+        err_body = b""
+        try:
+            if read_error_body:
+                err_body = e.read(min(int(max_bytes), 65536))
+        except Exception:
+            pass
+        finally:
+            try:
+                e.close()
+            except Exception:
+                pass
+        raise HttpStatusError(e.code, body=err_body, reason=str(getattr(e, "reason", ""))) from None
+
+
 def _friendly_error(e):
     """Map an exception to a short, safe error message (no URLs, no keys)."""
     if isinstance(e, json.JSONDecodeError):
         return "invalid JSON"
+    if isinstance(e, ResponseTooLargeError):
+        return "response too large"
     if isinstance(e, (socket.timeout, TimeoutError)):
         return "timed out"
     if isinstance(e, ConnectionRefusedError):
         return "connection refused"
     if isinstance(e, ConnectionResetError):
         return "connection reset"
-    if isinstance(e, urllib.error.HTTPError):
+    if isinstance(e, (HttpStatusError, urllib.error.HTTPError)):
         return "HTTP %s" % e.code
     if isinstance(e, urllib.error.URLError):
         reason = str(getattr(e, "reason", e)).lower()
@@ -199,27 +349,42 @@ def _friendly_error(e):
     return "request failed"
 
 
-def _scrub(text, api_key=None):
-    """Remove anything resembling a credential from an error string."""
-    text = str(text)
-    if api_key:
-        text = text.replace(str(api_key), "***")
-    # userinfo in URLs: scheme://user:pass@host -> scheme://***@host
-    text = re.sub(r"(?i)([a-z][a-z0-9+.-]*://)[^\s/@]*:[^\s/@]*@", r"\1***@", text)
-    return text[:300]
+def _is_transport_error(e):
+    """True when an exception indicates host/port/network failure rather than
+    an HTTP status or payload mismatch (so probing other paths is pointless)."""
+    if isinstance(e, (HttpStatusError, urllib.error.HTTPError, json.JSONDecodeError,
+                      ResponseTooLargeError)):
+        return False
+    return isinstance(e, (
+        socket.timeout, TimeoutError, ConnectionRefusedError, ConnectionResetError,
+        urllib.error.URLError, ValueError, OSError,
+    ))
 
 
-# ---------------------------------------------------------------------------
-# HTTP helpers (GET only)
-# ---------------------------------------------------------------------------
+class _Deadline:
+    """Single wall-clock budget shared across multi-probe adapters."""
+
+    __slots__ = ("end",)
+
+    def __init__(self, timeout):
+        self.end = time.monotonic() + max(0.05, float(timeout))
+
+    def remaining(self, cap=None):
+        rem = self.end - time.monotonic()
+        if cap is not None:
+            rem = min(rem, cap)
+        return rem
+
+    def expired(self):
+        return time.monotonic() >= self.end
+
 
 def _http_get(url, api_key, timeout, accept="application/json"):
     headers = {"Accept": accept, "User-Agent": "inframgt/adapters"}
     if api_key:
         headers["Authorization"] = "Bearer " + str(api_key)
-    req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    _, body = safe_http_get(url, headers=headers, timeout=timeout)
+    return body
 
 
 class _Session:
@@ -246,7 +411,7 @@ def _get_json(url, api_key, timeout, session=None):
     try:
         t0 = time.monotonic()
         body = _http_get(url, api_key, timeout)
-        value = json.loads(body.decode("utf-8"))
+        value = json.loads(body.decode("utf-8", "replace"))
         if session is not None:
             session.latency[url] = round((time.monotonic() - t0) * 1000.0, 1)
             session.data[url] = value
@@ -279,6 +444,17 @@ def _get_text(url, api_key, timeout, session=None):
         raise
 
 
+def _can_probe(deadline, session, url):
+    """True if url is already cached in session or deadline still has budget."""
+    if session is not None and url in session.data:
+        return True
+    return not deadline.expired()
+
+
+def _probe_timeout(deadline, cap=None):
+    return max(0.05, deadline.remaining(cap))
+
+
 def _elapsed(session, url, t0):
     """Latency of the primary request: the recorded probe latency when the
     response was already fetched during auto-detection, else measured now."""
@@ -299,19 +475,49 @@ def _target(endpoint):
 # Prometheus text parsing
 # ---------------------------------------------------------------------------
 
+# Supports optional {labels} (including quoted spaces/braces) and optional trailing timestamp.
 _PROM_LINE = re.compile(
-    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)\s*(?:\{.*\})?\s+(\S+)\s*$")
+    r'^([a-zA-Z_:][a-zA-Z0-9_:]*)\s*(?:\{(?:[^{}"]|"(?:\\.|[^"\\])*")*\})?\s+(\S+)(?:\s+[+-]?\d+)?\s*$'
+)
+
+
+def _suffix_match_rank(low_name, suffix):
+    """Return match specificity rank for a Prometheus metric name against a suffix:
+    0 = exact match, 1 = colon namespace (e.g. vllm:<suffix>),
+    2 = single underscore prefix (e.g. tensorfold_<suffix>), or None if no match.
+
+    Prevents sub-metrics like ``vllm:prefix_cache_prompt_tokens_total`` or
+    ``prefix_cache_prompt_tokens_total`` from matching ``prompt_tokens_total``.
+    """
+    if low_name == suffix:
+        return 0
+    if ":" in low_name:
+        if low_name.rsplit(":", 1)[1] == suffix:
+            return 1
+        return None
+    if low_name.endswith("_" + suffix):
+        head = low_name[: -(len(suffix) + 1)]
+        if head and "_" not in head and ":" not in head:
+            return 2
+    return None
+
+
+def _is_ratio_metric(name):
+    low = name.lower()
+    return any(_suffix_match_rank(low, s) is not None for s in _RATIO_METRIC_SUFFIXES)
 
 
 def _parse_prometheus(text):
-    """Parse Prometheus exposition text into {metric: summed value}.
+    """Parse Prometheus exposition text into {metric: aggregated value}.
 
-    Labels are stripped; multiple series of the same metric are summed;
-    NaN/+Inf/-Inf values are ignored; HELP/TYPE/comments are skipped.
+    Labels and optional trailing timestamps are stripped; multiple series of
+    counters/counts are summed while ratio/percentage gauges are averaged;
+    NaN/+Inf/-Inf values and HELP/TYPE/comments are skipped.
     """
-    values = {}
+    sums = {}
+    counts = {}
     if not isinstance(text, str):
-        return values
+        return {}
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -326,40 +532,62 @@ def _parse_prometheus(text):
             continue
         if not math.isfinite(v):
             continue
-        values[name] = values.get(name, 0.0) + v
+        sums[name] = sums.get(name, 0.0) + v
+        counts[name] = counts.get(name, 0) + 1
+
+    values = {}
+    for name, total in sums.items():
+        if _is_ratio_metric(name) and counts[name] > 1:
+            values[name] = total / counts[name]
+        else:
+            values[name] = total
     return values
 
 
+def _match_metric(parsed, suffix):
+    """Return (lowercased_name, value) for the highest-specificity match to suffix."""
+    best_rank = None
+    best = None
+    for name, value in parsed.items():
+        low = name.lower()
+        rank = _suffix_match_rank(low, suffix)
+        if rank is None:
+            continue
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            best = (low, value)
+            if rank == 0:
+                break
+    return best
+
+
 def _find_metric(parsed, *suffixes):
-    """First parsed metric whose (lowercased) name ends with a suffix."""
+    """First parsed metric matching any suffix in priority order."""
     for suffix in suffixes:
-        for name, value in parsed.items():
-            if name.lower().endswith(suffix):
-                return value
+        match = _match_metric(parsed, suffix)
+        if match is not None:
+            return match[1]
     return None
 
 
 def _apply_suffix_metrics(inner, parsed, suffixes):
-    """Fill snapshot numeric paths from parsed Prometheus metrics by name
-    suffix. First matching suffix per metric name wins; each path is set at
-    most once (first metric that maps to it)."""
-    matched = set()
-    for name, value in parsed.items():
-        low = name.lower()
-        for suffix, path in suffixes:
-            if not low.endswith(suffix):
-                continue
-            if path in matched:
-                break
-            v = value
-            if path == "metrics.kv_cache_usage":
-                v = _to_pct(v)
-            elif path == "metrics.gpu_utilization_pct" \
-                    and not low.endswith("pct") and v is not None and 0.0 <= v <= 1.0:
-                v = round(v * 100.0, 2)
-            _set(inner, path, v)
-            matched.add(path)
-            break
+    """Fill snapshot numeric paths from parsed Prometheus metrics by suffix
+    priority (outer loop over suffixes); each path is set at most once."""
+    matched_paths = set()
+    for suffix, path in suffixes:
+        if path in matched_paths:
+            continue
+        match = _match_metric(parsed, suffix)
+        if match is None:
+            continue
+        low, v = match
+        if path == "metrics.kv_cache_usage":
+            v = _to_pct(v)
+        elif path == "metrics.gpu_utilization_pct" \
+                and not low.endswith("pct") and v is not None and 0.0 <= v <= 1.0:
+            v = round(v * 100.0, 2)
+        _set(inner, path, v)
+        matched_paths.add(path)
 
 
 # ---------------------------------------------------------------------------
@@ -367,11 +595,12 @@ def _apply_suffix_metrics(inner, parsed, suffixes):
 # ---------------------------------------------------------------------------
 
 _QUANT_RE = re.compile(
-    r"[._-](IQ\d_[A-Za-z]+|Q\d(?:_[A-Za-z0-9]+)*|BF16|FP\d{1,2}|F16|F32|F8)(?=[._-]|$)",
-    re.IGNORECASE)
-_BIT_RE = re.compile(r"[._-](\d+)\s*bit\b", re.IGNORECASE)
-_CTX_K_RE = re.compile(r"[._-](\d{1,6})k\b", re.IGNORECASE)
-_CTX_NUM_RE = re.compile(r"[._-](\d{4,7})\b")
+    r"(?:^|[._:/-])(IQ\d_[A-Za-z0-9]+|Q\d(?:_[A-Za-z0-9]+)*|BF16|FP\d{1,2}|F16|F32|F8)(?=[._:/-]|$)",
+    re.IGNORECASE,
+)
+_BIT_RE = re.compile(r"(?:^|[._:/-])([1-9]\d?)\s*bit(?=[._:/-]|$)", re.IGNORECASE)
+_CTX_K_RE = re.compile(r"(?:^|[._:/-])([1-9]\d{0,3})k(?=[._:/-]|$)", re.IGNORECASE)
+_CTX_NUM_RE = re.compile(r"(?:^|[._:/-])(\d{4,7})(?=[._:/-]|$)")
 
 
 def _infer_quant_from_name(name):
@@ -393,11 +622,13 @@ def _infer_ctx_from_name(name):
         return None
     m = _CTX_K_RE.search(name)
     if m:
-        return int(m.group(1)) * 1024
+        k = int(m.group(1))
+        if 1 <= k <= 4096:
+            return k * 1024
     m = _CTX_NUM_RE.search(name)
     if m:
         n = int(m.group(1))
-        if n >= 2048 and (n % 1024 == 0 or n % 1000 == 0):
+        if 2048 <= n <= 4194304 and (n % 1024 == 0):
             return n
     return None
 
@@ -501,10 +732,11 @@ def fetch_ollama(endpoint, timeout, session=None):
     inner = _blank_inner()
     inner["detected_engine"] = "ollama"
     base, api_key = _target(endpoint)
+    deadline = _Deadline(timeout)
     url = base + "/api/tags"
     t0 = time.monotonic()
     try:
-        tags = _get_json(url, api_key, timeout, session)
+        tags = _get_json(url, api_key, _probe_timeout(deadline), session)
     except Exception as e:
         inner["error"] = _friendly_error(e)
         return inner
@@ -530,35 +762,42 @@ def fetch_ollama(endpoint, timeout, session=None):
              "context_length": None, "size_bytes": _num(item.get("size"))})
         quant_by_name[str(mid)] = quant
 
-    try:
-        version = _get_json(base + "/api/version", api_key, timeout, session)
-        if isinstance(version, dict) and version.get("version"):
-            inner["notes"].append("ollama version %s" % version["version"])
-    except Exception:
-        pass
+    ver_url = base + "/api/version"
+    if _can_probe(deadline, session, ver_url):
+        try:
+            version = _get_json(ver_url, api_key, _probe_timeout(deadline), session)
+            if isinstance(version, dict) and version.get("version"):
+                inner["notes"].append("ollama version %s" % version["version"])
+        except Exception:
+            pass
 
-    try:
-        ps = _get_json(base + "/api/ps", api_key, timeout, session)
-        ps_models = ps.get("models") if isinstance(ps, dict) else None
-        if isinstance(ps_models, list):
-            for item in ps_models:
-                if not isinstance(item, dict):
-                    continue
-                mid = item.get("name") or item.get("model")
-                if not mid:
-                    continue
-                info = item.get("model_info") if isinstance(item.get("model_info"), dict) else {}
-                ctx = _num(item.get("context_length")) or _num(info.get("general.context_length"))
-                size = _num(item.get("size_vram"))
-                if size is None:
-                    size = _num(item.get("size"))
-                inner["models_loaded"].append(
-                    {"id": str(mid), "quantization": quant_by_name.get(str(mid)),
-                     "context_length": ctx, "size_bytes": size, "state": "loaded"})
-            if ps_models:
+    ps_url = base + "/api/ps"
+    if _can_probe(deadline, session, ps_url):
+        try:
+            ps = _get_json(ps_url, api_key, _probe_timeout(deadline), session)
+            ps_models = ps.get("models") if isinstance(ps, dict) else None
+            if isinstance(ps_models, list):
+                for item in ps_models:
+                    if not isinstance(item, dict):
+                        continue
+                    mid = item.get("name") or item.get("model")
+                    if not mid:
+                        continue
+                    info = item.get("model_info") if isinstance(item.get("model_info"), dict) else {}
+                    ps_details = item.get("details") if isinstance(item.get("details"), dict) else {}
+                    ps_quant = item.get("quantization") or ps_details.get("quantization_level")
+                    if not isinstance(ps_quant, str) or not ps_quant:
+                        ps_quant = quant_by_name.get(str(mid))
+                    ctx = _num(item.get("context_length")) or _num(info.get("general.context_length"))
+                    size = _num(item.get("size_vram"))
+                    if size is None:
+                        size = _num(item.get("size"))
+                    inner["models_loaded"].append(
+                        {"id": str(mid), "quantization": ps_quant,
+                         "context_length": ctx, "size_bytes": size, "state": "loaded"})
                 inner["capabilities"].append("models.loaded")
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     inner["capabilities"].append("models.available")
     inner["notes"].append("Ollama exposes no request-queue or token-rate metrics; "
@@ -572,10 +811,11 @@ def fetch_vllm(endpoint, timeout, session=None):
     inner = _blank_inner()
     inner["detected_engine"] = "vllm"
     base, api_key = _target(endpoint)
+    deadline = _Deadline(timeout)
     url = base + "/v1/models"
     t0 = time.monotonic()
     try:
-        data = _get_json(url, api_key, timeout, session)
+        data = _get_json(url, api_key, _probe_timeout(deadline), session)
     except Exception as e:
         inner["error"] = _friendly_error(e)
         return inner
@@ -584,10 +824,16 @@ def fetch_vllm(endpoint, timeout, session=None):
     inner["models_available"] = _models_from_openai_payload(data)
 
     metrics_ok = False
-    try:
-        parsed = _parse_prometheus(_get_text(base + "/metrics", api_key, timeout, session))
-        metrics_ok = True
-    except Exception:
+    metrics_url = base + "/metrics"
+    if _can_probe(deadline, session, metrics_url):
+        try:
+            parsed = _parse_prometheus(
+                _get_text(metrics_url, api_key, _probe_timeout(deadline), session)
+            )
+            metrics_ok = True
+        except Exception:
+            parsed = {}
+    else:
         parsed = {}
 
     if metrics_ok:
@@ -605,6 +851,8 @@ def fetch_vllm(endpoint, timeout, session=None):
         inner["capabilities"].append("requests")
     if _has_any(inner, "tokens"):
         inner["capabilities"].append("tokens")
+    if _has_any(inner, "metrics"):
+        inner["capabilities"].append("metrics")
     if inner["metrics"]["kv_cache_usage"] is not None:
         inner["capabilities"].append("metrics.kv_cache")
     _apply_inferred_metadata(inner)
@@ -613,14 +861,15 @@ def fetch_vllm(endpoint, timeout, session=None):
 
 def fetch_llamacpp(endpoint, timeout, session=None):
     """llama.cpp server: /v1/models (required); /props, /health, /slots and
-    /metrics are optional probes."""
+    /metrics are optional probes within a single timeout budget."""
     inner = _blank_inner()
     inner["detected_engine"] = "llamacpp"
     base, api_key = _target(endpoint)
+    deadline = _Deadline(timeout)
     url = base + "/v1/models"
     t0 = time.monotonic()
     try:
-        data = _get_json(url, api_key, timeout, session)
+        data = _get_json(url, api_key, _probe_timeout(deadline), session)
     except Exception as e:
         inner["error"] = _friendly_error(e)
         return inner
@@ -630,12 +879,14 @@ def fetch_llamacpp(endpoint, timeout, session=None):
     inner["capabilities"].append("models.available")
 
     props = None
-    try:
-        props = _get_json(base + "/props", api_key, timeout, session)
-        if not isinstance(props, dict):
+    props_url = base + "/props"
+    if _can_probe(deadline, session, props_url):
+        try:
+            props = _get_json(props_url, api_key, _probe_timeout(deadline), session)
+            if not isinstance(props, dict):
+                props = None
+        except Exception:
             props = None
-    except Exception:
-        props = None
     n_ctx = None
     total_slots = None
     model_path = None
@@ -647,14 +898,21 @@ def fetch_llamacpp(endpoint, timeout, session=None):
         model_path = props.get("model_path")
 
     slots = None
-    try:
-        slots = _get_json(base + "/slots", api_key, timeout, session)
-        if not isinstance(slots, list):
+    slots_url = base + "/slots"
+    if _can_probe(deadline, session, slots_url):
+        try:
+            slots = _get_json(slots_url, api_key, _probe_timeout(deadline), session)
+            if not isinstance(slots, list):
+                slots = None
+        except Exception:
             slots = None
-    except Exception:
-        slots = None
     if slots is not None:
-        active = sum(1 for s in slots if isinstance(s, dict) and str(s.get("state")) == "1")
+        active = sum(
+            1 for s in slots
+            if isinstance(s, dict) and (
+                s.get("is_processing") is True or str(s.get("state")) == "1"
+            )
+        )
         _set(inner, "requests.active", active)
         _set(inner, "requests.max_concurrency", len(slots) if slots else total_slots)
         inner["capabilities"].append("requests")
@@ -662,12 +920,14 @@ def fetch_llamacpp(endpoint, timeout, session=None):
         _set(inner, "requests.max_concurrency", total_slots)
         inner["capabilities"].append("requests")
 
-    try:
-        health = _get_json(base + "/health", api_key, timeout, session)
-        if isinstance(health, dict) and health.get("status"):
-            inner["notes"].append("health: %s" % health["status"])
-    except Exception:
-        pass
+    health_url = base + "/health"
+    if _can_probe(deadline, session, health_url):
+        try:
+            health = _get_json(health_url, api_key, _probe_timeout(deadline), session)
+            if isinstance(health, dict) and health.get("status"):
+                inner["notes"].append("health: %s" % health["status"])
+        except Exception:
+            pass
 
     loaded_id = None
     if model_path:
@@ -675,26 +935,43 @@ def fetch_llamacpp(endpoint, timeout, session=None):
     if not loaded_id and inner["models_available"]:
         loaded_id = inner["models_available"][0]["id"]
     if loaded_id:
-        inner["models_loaded"].append({"id": str(loaded_id), "quantization": None,
-                                       "context_length": n_ctx, "size_bytes": None,
-                                       "state": "loaded"})
+        matched_avail = None
+        for m in inner["models_available"]:
+            if m.get("id") == loaded_id:
+                matched_avail = m
+                break
+        if matched_avail is None and len(inner["models_available"]) == 1:
+            matched_avail = inner["models_available"][0]
+        inner["models_loaded"].append({
+            "id": str(loaded_id),
+            "quantization": matched_avail.get("quantization") if matched_avail else None,
+            "context_length": n_ctx if n_ctx is not None else (
+                matched_avail.get("context_length") if matched_avail else None
+            ),
+            "size_bytes": matched_avail.get("size_bytes") if matched_avail else None,
+            "state": "loaded",
+        })
         inner["capabilities"].append("models.loaded")
 
-    try:
-        parsed = _parse_prometheus(_get_text(base + "/metrics", api_key, timeout, session))
-        _set(inner, "tokens.total_prompt",
-             _find_metric(parsed, "prompt_tokens_total"))
-        _set(inner, "tokens.total_generation",
-             _find_metric(parsed, "tokens_predicted_total", "predicted_tokens_total",
-                          "tokens_generated_total", "generation_tokens_total"))
-        _set(inner, "tokens.prompt_per_sec",
-             _find_metric(parsed, "prompt_tokens_seconds"))
-        _set(inner, "tokens.generation_per_sec",
-             _find_metric(parsed, "tokens_predicted_seconds", "predicted_tokens_seconds"))
-        if _has_any(inner, "tokens"):
-            inner["capabilities"].append("tokens")
-    except Exception:
-        pass
+    metrics_url = base + "/metrics"
+    if _can_probe(deadline, session, metrics_url):
+        try:
+            parsed = _parse_prometheus(
+                _get_text(metrics_url, api_key, _probe_timeout(deadline), session)
+            )
+            _set(inner, "tokens.total_prompt",
+                 _find_metric(parsed, "prompt_tokens_total"))
+            _set(inner, "tokens.total_generation",
+                 _find_metric(parsed, "tokens_predicted_total", "predicted_tokens_total",
+                              "tokens_generated_total", "generation_tokens_total"))
+            _set(inner, "tokens.prompt_per_sec",
+                 _find_metric(parsed, "prompt_tokens_seconds"))
+            _set(inner, "tokens.generation_per_sec",
+                 _find_metric(parsed, "tokens_predicted_seconds", "predicted_tokens_seconds"))
+            if _has_any(inner, "tokens"):
+                inner["capabilities"].append("tokens")
+        except Exception:
+            pass
 
     _apply_inferred_metadata(inner)
     return inner
@@ -706,15 +983,17 @@ def _fetch_openai_compatible(endpoint, timeout, engine_id, session=None,
     """Shared adapter for OpenAI-compatible engines.
 
     /v1/models is the only required request; every other probe tolerates
-    404/connection errors without marking the endpoint unreachable.
+    404/connection errors without marking the endpoint unreachable, all within
+    one timeout budget.
     """
     inner = _blank_inner()
     inner["detected_engine"] = engine_id
     base, api_key = _target(endpoint)
+    deadline = _Deadline(timeout)
     url = base + "/v1/models"
     t0 = time.monotonic()
     try:
-        data = _get_json(url, api_key, timeout, session)
+        data = _get_json(url, api_key, _probe_timeout(deadline), session)
     except Exception as e:
         inner["error"] = _friendly_error(e)
         return inner
@@ -724,31 +1003,42 @@ def _fetch_openai_compatible(endpoint, timeout, engine_id, session=None,
     inner["capabilities"].append("models.available")
 
     if metric_suffixes:
-        try:
-            parsed = _parse_prometheus(_get_text(base + "/metrics", api_key, timeout, session))
-            _apply_suffix_metrics(inner, parsed, metric_suffixes)
-            if _has_any(inner, "requests"):
-                inner["capabilities"].append("requests")
-            if _has_any(inner, "tokens"):
-                inner["capabilities"].append("tokens")
-            if _has_any(inner, "metrics"):
-                inner["capabilities"].append("metrics")
-        except Exception:
-            pass
+        metrics_url = base + "/metrics"
+        if _can_probe(deadline, session, metrics_url):
+            try:
+                parsed = _parse_prometheus(
+                    _get_text(metrics_url, api_key, _probe_timeout(deadline), session)
+                )
+                _apply_suffix_metrics(inner, parsed, metric_suffixes)
+                if _has_any(inner, "requests"):
+                    inner["capabilities"].append("requests")
+                if _has_any(inner, "tokens"):
+                    inner["capabilities"].append("tokens")
+                if _has_any(inner, "metrics"):
+                    inner["capabilities"].append("metrics")
+                if inner["metrics"]["kv_cache_usage"] is not None:
+                    inner["capabilities"].append("metrics.kv_cache")
+            except Exception:
+                pass
 
     if status_probe:
+        status_ok = False
         by_id = {}
         for probe_path in ("/v1/models/status", "/status"):
+            probe_url = base + probe_path
+            if not _can_probe(deadline, session, probe_url):
+                break
             try:
-                status = _get_json(base + probe_path, api_key, timeout, session)
+                status = _get_json(probe_url, api_key, _probe_timeout(deadline), session)
             except Exception:
                 continue
             if isinstance(status, dict) and isinstance(status.get("models"), list):
+                status_ok = True
                 for m in status["models"]:
                     if isinstance(m, dict) and m.get("id"):
                         by_id[str(m["id"])] = m
                 break
-        if by_id:
+        if status_ok:
             for m in inner["models_available"]:
                 st = by_id.get(m["id"])
                 if st is not None and st.get("loaded"):
@@ -756,9 +1046,8 @@ def _fetch_openai_compatible(endpoint, timeout, engine_id, session=None,
                     if mem is not None and m["size_bytes"] is None:
                         m["size_bytes"] = mem
                     inner["models_loaded"].append(dict(m, state="loaded"))
-            if inner["models_loaded"]:
-                inner["capabilities"].append("models.loaded")
-            else:
+            inner["capabilities"].append("models.loaded")
+            if not inner["models_loaded"]:
                 inner["notes"].append("status endpoint reports no loaded models")
         elif all_loaded:
             for m in inner["models_available"]:
@@ -774,12 +1063,14 @@ def _fetch_openai_compatible(endpoint, timeout, engine_id, session=None,
         inner["capabilities"].append("models.loaded")
 
     if probe_health:
-        try:
-            health = _get_json(base + "/health", api_key, timeout, session)
-            if isinstance(health, dict) and health.get("status"):
-                inner["notes"].append("health status: %s" % health["status"])
-        except Exception:
-            pass
+        health_url = base + "/health"
+        if _can_probe(deadline, session, health_url):
+            try:
+                health = _get_json(health_url, api_key, _probe_timeout(deadline), session)
+                if isinstance(health, dict) and health.get("status"):
+                    inner["notes"].append("health status: %s" % health["status"])
+            except Exception:
+                pass
 
     _apply_inferred_metadata(inner)
     return inner
@@ -820,18 +1111,23 @@ def fetch_openai(endpoint, timeout, session=None):
 # auto-detection
 # ---------------------------------------------------------------------------
 
+_MLX_OWNER_RE = re.compile(r"(?:^|[^a-z0-9])mlx(?:$|[^a-z0-9])")
+
+
 def _auto_detect(endpoint, timeout, session):
     """Probe signatures in a fixed order within the timeout budget.
 
     Returns (resolved_engine or None, first_error or None). Probe responses
     are cached in the session so the chosen adapter never re-issues them.
+    Short-circuits immediately on transport-level failures (connection
+    refused, DNS failure, timeout, invalid URL).
     """
     base, api_key = _target(endpoint)
-    deadline = time.monotonic() + max(timeout, 0.5)
+    deadline = _Deadline(timeout)
     first_error = None
 
     def budget():
-        return max(0.05, min(2.0, deadline - time.monotonic()))
+        return _probe_timeout(deadline, cap=2.0)
 
     def record(e):
         nonlocal first_error
@@ -845,22 +1141,35 @@ def _auto_detect(endpoint, timeout, session):
             return "ollama", None
     except Exception as e:
         record(e)
+        if _is_transport_error(e):
+            return None, first_error
+
+    if deadline.expired():
+        return None, first_error or "timed out"
     try:
         version = _get_json(base + "/api/version", api_key, budget(), session)
         if isinstance(version, dict) and version.get("version"):
             return "ollama", None
     except Exception as e:
         record(e)
+        if _is_transport_error(e):
+            return None, first_error
 
     # 2. vLLM Prometheus metrics.
+    if deadline.expired():
+        return None, first_error or "timed out"
     try:
         text = _get_text(base + "/metrics", api_key, budget(), session)
         if "vllm:" in text:
             return "vllm", None
     except Exception as e:
         record(e)
+        if _is_transport_error(e):
+            return None, first_error
 
     # 3. llama.cpp /props (the /health signature alone is not conclusive).
+    if deadline.expired():
+        return None, first_error or "timed out"
     try:
         props = _get_json(base + "/props", api_key, budget(), session)
         if isinstance(props, dict) and ("default_generation_settings" in props
@@ -868,15 +1177,33 @@ def _auto_detect(endpoint, timeout, session):
             return "llamacpp", None
     except Exception as e:
         record(e)
+        if _is_transport_error(e):
+            return None, first_error
 
-    # 4. OpenAI-compatible: sniff owned_by / ids for known local engines.
+    # 4. OpenAI-compatible: sniff owned_by / server metadata (not model IDs)
+    # for known local engines so an OpenAI server hosting an "mlx-*" model is
+    # not misclassified as mlx-lm.
+    if deadline.expired():
+        return None, first_error or "timed out"
     try:
         data = _get_json(base + "/v1/models", api_key, budget(), session)
         if isinstance(data, dict) and isinstance(data.get("data"), list):
-            blob = json.dumps(data).lower()
-            for eng in ("omlx", "tensorfold", "mlx"):
-                if eng in blob:
+            owners = []
+            for item in data["data"]:
+                if isinstance(item, dict):
+                    ob = item.get("owned_by")
+                    if isinstance(ob, str) and ob:
+                        owners.append(ob.lower())
+            for field in ("engine", "server", "owned_by"):
+                val = data.get(field)
+                if isinstance(val, str) and val:
+                    owners.append(val.lower())
+            owner_blob = " ".join(owners)
+            for eng in ("omlx", "tensorfold"):
+                if eng in owner_blob:
                     return eng, None
+            if _MLX_OWNER_RE.search(owner_blob):
+                return "mlx", None
             return "openai", None
     except Exception as e:
         record(e)
@@ -906,7 +1233,7 @@ def _build_result(endpoint, engine, inner):
         "name": endpoint.get("name") or endpoint.get("id"),
         "engine": engine,
         "detected_engine": inner.get("detected_engine"),
-        "base_url": endpoint.get("base_url"),
+        "base_url": scrub_url(endpoint.get("base_url")),
         "nodes": list(nodes) if isinstance(nodes, (list, tuple)) else [],
         "reachable": bool(inner.get("reachable")),
         "error": inner.get("error"),
@@ -923,40 +1250,46 @@ def _build_result(endpoint, engine, inner):
     }
 
 
+def _valid_timeout(raw):
+    if isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return val
+
+
 def fetch_snapshot(endpoint, timeout):
     """Fetch a snapshot for one inference endpoint. Never raises; on any
     failure returns reachable False with a short, safe error string."""
     ep = endpoint if isinstance(endpoint, dict) else {}
     engine = ep.get("engine")
-    engine = engine if isinstance(engine, str) and engine else "auto"
+    engine = engine.strip().lower() if isinstance(engine, str) and engine.strip() else "auto"
 
-    try:
-        timeout = float(timeout)
-    except (TypeError, ValueError):
-        timeout = None
-    if not timeout or timeout <= 0:
-        try:
-            timeout = float(ep.get("timeout_s") or 4.0)
-        except (TypeError, ValueError):
-            timeout = 4.0
+    resolved_timeout = _valid_timeout(timeout)
+    if resolved_timeout is None:
+        resolved_timeout = _valid_timeout(ep.get("timeout_s")) or 4.0
 
     try:
         if engine in _ENGINE_ADAPTERS:
-            inner = _ENGINE_ADAPTERS[engine](ep, timeout)
+            inner = _ENGINE_ADAPTERS[engine](ep, resolved_timeout)
         else:
             detected = ep.get("detected_engine")
             if isinstance(detected, str) and detected in _ENGINE_ADAPTERS:
                 # Auto with a cached detection: dispatch directly, no probes.
-                inner = _ENGINE_ADAPTERS[detected](ep, timeout)
+                inner = _ENGINE_ADAPTERS[detected](ep, resolved_timeout)
             else:
                 session = _Session()
-                deadline = time.monotonic() + timeout
-                resolved, first_error = _auto_detect(ep, timeout, session)
+                deadline = _Deadline(resolved_timeout)
+                resolved, first_error = _auto_detect(ep, resolved_timeout, session)
                 if resolved is None:
                     inner = _blank_inner()
                     inner["error"] = first_error or "no compatible engine detected"
                 else:
-                    remaining = max(0.05, deadline - time.monotonic())
+                    remaining = max(0.05, deadline.remaining())
                     inner = _ENGINE_ADAPTERS[resolved](ep, remaining, session)
         return _build_result(ep, engine, inner)
     except Exception as e:

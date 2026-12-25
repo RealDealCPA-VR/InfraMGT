@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  InfraMGT macOS launchd daemon template for the node collector.
+
+  Install (Apple Silicon uses /opt/homebrew/bin/python3; Intel Macs typically
+  use /usr/local/bin/python3 — do NOT use stock /usr/bin/python3 3.9.x):
+    sudo cp deploy/com.inframgt.collector.plist /Library/LaunchDaemons/
+    # Edit node-id, Python path if needed, and INFRAMGT_NODE_TOKEN below.
+    sudo chown root:wheel /Library/LaunchDaemons/com.inframgt.collector.plist
+    sudo chmod 600 /Library/LaunchDaemons/com.inframgt.collector.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.inframgt.collector.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.inframgt.collector</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>/opt/inframgt/collector.py</string>
+    <string>serve</string>
+    <string>--tailscale</string>
+    <string>--port</string>
+    <string>8788</string>
+    <string>--node-id</string>
+    <string>mac-studio</string>
+    <string>--token-env</string>
+    <string>INFRAMGT_NODE_TOKEN</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>/opt/inframgt</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>INFRAMGT_NODE_TOKEN</key>
+    <string>replace-with-long-random-secret</string>
+  </dict>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <key>KeepAlive</key>
+  <true/>
+
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+
+  <key>StandardOutPath</key>
+  <string>/var/log/inframgt-collector.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>/var/log/inframgt-collector.log</string>
+</dict>
+</plist>

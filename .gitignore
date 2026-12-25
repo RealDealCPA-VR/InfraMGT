@@ -3,10 +3,16 @@ data/
 *.db
 *.db-wal
 *.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite*
 
 # Local config and secrets
 config.json
 .env
+*.env
+.env.*
+!deploy/*.env.example
 *.local.json
 
 # Local preview harness and logs
@@ -14,10 +20,20 @@ config.json
 *.log
 *.pid
 
-# Python
+# Python virtual environments, bytecode, packaging, and caches
+.venv/
+venv/
+env/
 __pycache__/
 *.py[cod]
+dist/
+build/
+*.egg-info/
 .pytest_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
 
 # OS / editors
 .DS_Store

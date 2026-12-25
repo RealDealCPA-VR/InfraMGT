@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="132" height="20" role="img" aria-label="api: read-only, GET and HEAD only">
+<svg xmlns="http://www.w3.org/2000/svg" width="132" height="20" role="img" aria-label="api: read-only (server GET/HEAD, collector GET only)">
   <clipPath id="r"><rect width="132" height="20" rx="3"/></clipPath>
   <g clip-path="url(#r)">
     <rect width="32" height="20" fill="#2a3a55"/>

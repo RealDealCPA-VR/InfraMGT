@@ -28,11 +28,22 @@
       <span id="status-pill" class="pill pill-idle"><span class="pill-dot"></span>Waiting</span>
       <span id="live-indicator" class="live live-connecting"><span class="live-dot"></span>Connecting</span>
       <span id="updated-clock" class="clock mono" title="Waiting for first update">-</span>
+      <button id="signout-btn" class="btn btn-ghost" type="button" hidden title="Clear stored bearer token">Sign out</button>
       <button id="refresh-btn" class="btn" type="button">Refresh</button>
     </div>
   </header>
 
-  <div id="banner" class="banner" hidden>Connection lost. Retrying.</div>
+  <div id="banner" class="banner" role="alert" hidden>
+    <div class="banner-inner">
+      <span id="banner-text" class="banner-text">Connection lost. Retrying.</span>
+      <form id="auth-form" class="banner-auth" hidden>
+        <label class="sr-only" for="token-input">Bearer token</label>
+        <input id="token-input" class="input input-sm mono" type="password" placeholder="Enter bearer token" autocomplete="off" spellcheck="false">
+        <button type="submit" class="btn btn-sm">Apply token</button>
+        <button type="button" id="token-clear-btn" class="btn btn-sm btn-ghost">Clear</button>
+      </form>
+    </div>
+  </div>
 
   <div class="shell">
     <main class="main">
@@ -42,14 +53,21 @@
         <p id="hero-sub" class="hero-sub">Connecting to telemetry...</p>
       </section>
       <section id="kpis" class="kpis" aria-label="Summary"></section>
-      <nav class="tabs" role="tablist" aria-label="Views">
-        <button type="button" class="tab active" data-tab="topology" role="tab" aria-selected="true">Topology</button>
-        <button type="button" class="tab" data-tab="endpoints" role="tab" aria-selected="false">Endpoints<span class="tab-count" hidden></span></button>
-        <button type="button" class="tab" data-tab="nodes" role="tab" aria-selected="false">Nodes<span class="tab-count" hidden></span></button>
-        <button type="button" class="tab" data-tab="models" role="tab" aria-selected="false">Models<span class="tab-count" hidden></span></button>
-      </nav>
-      <section id="grid" class="grid" aria-live="polite"></section>
-      <footer class="foot">InfraMGT &middot; read-only telemetry API at <span class="mono">/api/v1/overview</span></footer>
+      <div class="tabs" role="tablist" aria-label="Views">
+        <button type="button" id="tab-topology" class="tab active" data-tab="topology" role="tab" aria-selected="true" aria-controls="tabpanel" tabindex="0">Topology</button>
+        <button type="button" id="tab-endpoints" class="tab" data-tab="endpoints" role="tab" aria-selected="false" aria-controls="tabpanel" tabindex="-1">Endpoints<span class="tab-count" hidden></span></button>
+        <button type="button" id="tab-nodes" class="tab" data-tab="nodes" role="tab" aria-selected="false" aria-controls="tabpanel" tabindex="-1">Nodes<span class="tab-count" hidden></span></button>
+        <button type="button" id="tab-models" class="tab" data-tab="models" role="tab" aria-selected="false" aria-controls="tabpanel" tabindex="-1">Models<span class="tab-count" hidden></span></button>
+      </div>
+      <div id="tabpanel" class="tabpanel" role="tabpanel" aria-labelledby="tab-topology">
+        <div id="list-toolbar" class="list-toolbar" hidden>
+          <input id="list-search" class="input" type="search" placeholder="Filter..." aria-label="Filter items">
+          <div id="list-status-filters" class="filter-group" role="group" aria-label="Status filter"></div>
+          <span id="list-filter-count" class="filter-count muted" hidden></span>
+        </div>
+        <section id="grid" class="grid"></section>
+      </div>
+      <footer class="foot">InfraMGT <span id="server-version" class="mono" hidden></span>&middot; read-only telemetry API at <span class="mono">/api/v1/overview</span></footer>
     </main>
     <aside class="events-panel" aria-label="Recent events">
       <h2 class="sec-label events-title">Activity</h2>

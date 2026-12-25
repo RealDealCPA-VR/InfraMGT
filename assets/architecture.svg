@@ -1,12 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-label="InfraMGT architecture: node collectors and inference endpoints polled by a central server over Tailscale">
-  <defs>
-    <marker id="dot" markerWidth="6" markerHeight="6" refX="3" refY="3">
-      <circle cx="3" cy="3" r="2" fill="#4c9ef5"/>
-    </marker>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="440" viewBox="0 0 880 440" role="img" aria-label="InfraMGT architecture: telemetry flows from node collectors and inference endpoints into the central monitoring hub over Tailscale, then down to the dashboard and API consumers">
   <rect width="880" height="440" fill="#0b1220"/>
   <text x="440" y="24" text-anchor="middle" font-family="ui-monospace, 'Courier New', monospace" font-size="12" fill="#4f6487">tailscale network (100.x.y.z) &#183; nothing exposed publicly</text>
 
+  <!-- Telemetry flow lines: nodes -> hub, endpoints -> hub, hub -> consumers -->
   <line x1="160" y1="90"  x2="430" y2="210" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
   </line>
@@ -16,19 +12,20 @@
   <line x1="160" y1="340" x2="430" y2="220" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.8s" repeatCount="indefinite"/>
   </line>
-  <line x1="560" y1="200" x2="700" y2="90"  stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+  <line x1="700" y1="90"  x2="560" y2="200" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
   </line>
-  <line x1="560" y1="215" x2="700" y2="215" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+  <line x1="700" y1="215" x2="560" y2="215" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.4s" repeatCount="indefinite"/>
   </line>
-  <line x1="560" y1="230" x2="700" y2="340" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+  <line x1="700" y1="340" x2="560" y2="230" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" begin="0.8s" repeatCount="indefinite"/>
   </line>
-  <line x1="495" y1="265" x2="495" y2="355" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
+  <line x1="495" y1="254" x2="495" y2="355" stroke="#23395c" stroke-width="1.5" stroke-dasharray="5 6">
     <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.4s" repeatCount="indefinite"/>
   </line>
 
+  <!-- Animated pulses matching telemetry direction: nodes -> hub, endpoints -> hub, hub -> consumers -->
   <circle r="3" fill="#7fe3a8">
     <animateMotion path="M160 90 L430 210" dur="2.2s" repeatCount="indefinite"/>
   </circle>
@@ -39,16 +36,16 @@
     <animateMotion path="M160 340 L430 220" dur="2.4s" repeatCount="indefinite"/>
   </circle>
   <circle r="3" fill="#9ecbff">
-    <animateMotion path="M560 200 L700 90" dur="2.2s" repeatCount="indefinite"/>
+    <animateMotion path="M700 90 L560 200" dur="2.2s" repeatCount="indefinite"/>
   </circle>
   <circle r="3" fill="#9ecbff">
-    <animateMotion path="M560 215 L700 215" dur="2.6s" repeatCount="indefinite"/>
+    <animateMotion path="M700 215 L560 215" dur="2.6s" repeatCount="indefinite"/>
   </circle>
   <circle r="3" fill="#9ecbff">
-    <animateMotion path="M560 230 L700 340" dur="2.4s" repeatCount="indefinite"/>
+    <animateMotion path="M700 340 L560 230" dur="2.4s" repeatCount="indefinite"/>
   </circle>
   <circle r="3" fill="#c8a04a">
-    <animateMotion path="M495 265 L495 355" dur="2.0s" repeatCount="indefinite"/>
+    <animateMotion path="M495 254 L495 355" dur="2.0s" repeatCount="indefinite"/>
   </circle>
 
   <g font-family="ui-monospace, 'Courier New', monospace" font-size="11">

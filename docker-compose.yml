@@ -1,0 +1,44 @@
+# InfraMGT central monitoring server (Docker Compose).
+#
+# Prerequisites:
+#   1. Copy example.config.json to config.json, set:
+#        "server": { "host": "0.0.0.0", "port": 8787, "allowed_cidrs": [], ... }
+#        "history": { "enabled": true, "db_path": "/data/inframgt.db", "retention_days": 14 }
+#      (Docker bridge traffic arrives from the container bridge gateway rather than
+#      127.0.0.1, so use allowed_cidrs: [] or include your Docker bridge subnet,
+#      and keep the host port mapping restricted to 127.0.0.1:8787:8787 below.)
+#      Add your Tailscale/LAN node & endpoint URLs.
+#   2. Export secrets in your shell or create a local .env file (gitignored), e.g.:
+#        INFRAMGT_NODE_TOKEN=replace-with-long-random-secret
+#   3. Run: docker compose up -d --build
+#
+# Note: Bind to 127.0.0.1 on the host and front with `tailscale serve` or an
+# HTTPS reverse proxy. Run collector.py directly on bare-metal hosts (systemd /
+# launchd / Windows Task Scheduler) for full CPU, GPU, and disk telemetry.
+
+services:
+  inframgt:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: inframgt-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      - INFRAMGT_NODE_TOKEN=${INFRAMGT_NODE_TOKEN:-}
+      - INFRAMGT_API_TOKEN=${INFRAMGT_API_TOKEN:-}
+      - OPENAI_COMPAT_KEY=${OPENAI_COMPAT_KEY:-}
+    volumes:
+      - ./config.json:/etc/inframgt/config.json:ro
+      - inframgt-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  inframgt-data:

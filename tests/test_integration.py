@@ -50,7 +50,7 @@ def _start_server(handler):
 
 
 class _HandlerBase(BaseHTTPRequestHandler):
-    """Routes: path -> ('json', object) or ('text', status, text); missing -> 404."""
+    """Routes: path -> ('json', object) or ('text', status, text) or callable; missing -> 404."""
     routes = {}
 
     def do_GET(self):
@@ -59,6 +59,8 @@ class _HandlerBase(BaseHTTPRequestHandler):
         if entry is None:
             self._send_json(404, {"error": "not found"})
             return
+        if callable(entry):
+            entry = entry()
         if entry[0] == "json":
             self._send_json(200, entry[1])
         else:
@@ -99,7 +101,7 @@ class OllamaMockHandler(_HandlerBase):
     }
 
 
-VLLM_METRICS = (
+VLLM_METRICS_TEMPLATE = (
     "# HELP vllm:num_requests_running Number of requests running on GPU.\n"
     "# TYPE vllm:num_requests_running gauge\n"
     'vllm:num_requests_running{model_name="mock-llm"} 2.0\n'
@@ -108,10 +110,10 @@ VLLM_METRICS = (
     'vllm:num_requests_waiting{model_name="mock-llm"} 1.0\n'
     "# HELP vllm:generation_tokens_total Number of generation tokens processed.\n"
     "# TYPE vllm:generation_tokens_total counter\n"
-    'vllm:generation_tokens_total{model_name="mock-llm"} 1000.0\n'
+    'vllm:generation_tokens_total{model_name="mock-llm"} %.1f\n'
     "# HELP vllm:prompt_tokens_total Number of prefill tokens processed.\n"
     "# TYPE vllm:prompt_tokens_total counter\n"
-    'vllm:prompt_tokens_total{model_name="mock-llm"} 2500.0\n'
+    'vllm:prompt_tokens_total{model_name="mock-llm"} %.1f\n'
     "# HELP vllm:gpu_cache_usage_perc GPU cache usage percentage 0-1.\n"
     "# TYPE vllm:gpu_cache_usage_perc gauge\n"
     'vllm:gpu_cache_usage_perc{model_name="mock-llm"} 0.42\n'
@@ -119,11 +121,27 @@ VLLM_METRICS = (
 
 
 class VllmMockHandler(_HandlerBase):
+    _lock = threading.Lock()
+    _hits = 0
+
+    @classmethod
+    def reset(cls):
+        with cls._lock:
+            cls._hits = 0
+
+    @staticmethod
+    def _metrics():
+        with VllmMockHandler._lock:
+            VllmMockHandler._hits += 1
+            gen_total = 1000.0 + (VllmMockHandler._hits - 1) * 120.0
+            prompt_total = 2500.0 + (VllmMockHandler._hits - 1) * 300.0
+        return ("text", 200, VLLM_METRICS_TEMPLATE % (gen_total, prompt_total))
+
     routes = {
         "/v1/models": ("json", {"object": "list", "data": [
             {"id": "mock-llm", "max_model_len": 8192},
         ]}),
-        "/metrics": ("text", 200, VLLM_METRICS),
+        "/metrics": _metrics.__func__,
     }
 
 
@@ -145,6 +163,7 @@ class TestEndToEnd(unittest.TestCase):
         tmp = Path(cls._tmp.name)
         cls._old_token = os.environ.pop(TOKEN_ENV, None)
         os.environ[TOKEN_ENV] = NODE_TOKEN
+        VllmMockHandler.reset()
 
         # --- real node collector ------------------------------------------
         cls.collector_srv = collector.make_server("127.0.0.1", 0, "test-node",
@@ -226,7 +245,10 @@ class TestEndToEnd(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as r:
                 return r.status, r.headers, r.read().decode("utf-8")
         except urllib.error.HTTPError as e:
-            return e.code, e.headers, e.read().decode("utf-8")
+            try:
+                return e.code, e.headers, e.read().decode("utf-8")
+            finally:
+                e.close()
 
     def _fetch_json(self, path, method="GET"):
         status, headers, body = self._fetch(path, method)
@@ -270,18 +292,20 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(ep["detected_engine"], "vllm")
         self.assertEqual(ep["requests"]["active"], 2)
         self.assertEqual(ep["requests"]["queued"], 1)
-        self.assertEqual(ep["tokens"]["total_generation"], 1000.0)
-        self.assertEqual(ep["tokens"]["total_prompt"], 2500.0)
+        self.assertGreaterEqual(ep["tokens"]["total_generation"], 1120.0)
+        self.assertGreaterEqual(ep["tokens"]["total_prompt"], 2800.0)
         self.assertAlmostEqual(ep["metrics"]["kv_cache_usage"], 42.0, places=6)
         self.assertIn("mock-llm", [m["id"] for m in ep["models_loaded"]])
 
     def test_vllm_generation_per_sec_estimated_after_second_poll(self):
         ep = self._state()["endpoints"]["vllm-main"]
         # The vLLM adapter leaves rates null (Prometheus counters only); the
-        # poller estimates them from deltas on the second poll.
+        # poller estimates positive rates from incrementing deltas on poll 2.
         self.assertIsNotNone(ep["tokens"]["generation_per_sec"])
+        self.assertGreater(ep["tokens"]["generation_per_sec"], 0.0)
         self.assertEqual(ep["quality"]["tokens.generation_per_sec"], "estimated")
         self.assertIsNotNone(ep["tokens"]["prompt_per_sec"])
+        self.assertGreater(ep["tokens"]["prompt_per_sec"], 0.0)
         self.assertEqual(ep["quality"]["tokens.prompt_per_sec"], "estimated")
 
     def test_generic_openai_endpoint(self):
@@ -304,7 +328,8 @@ class TestEndToEnd(unittest.TestCase):
         pts = self.store.query_history("node", "test-node", "memory.usage_pct",
                                        0, int(time.time()) + 60)
         self.assertGreaterEqual(len(pts), 1)
-        self.assertEqual(pts[0]["q"], "measured")  # Windows GlobalMemoryStatusEx
+        expected_q = "measured" if os.name == "nt" else "estimated"
+        self.assertEqual(pts[0]["q"], expected_q)
 
     def test_history_has_estimated_rate_samples(self):
         pts = self.store.query_history("endpoint", "vllm-main",
@@ -318,6 +343,8 @@ class TestEndToEnd(unittest.TestCase):
         status, data = self._fetch_json("/api/v1/health")
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["history_enabled"])
+        self.assertIsInstance(data["last_poll_age_s"], (int, float))
 
     def test_overview_route(self):
         status, data = self._fetch_json("/api/v1/overview")
@@ -328,6 +355,7 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(s["endpoints"], {"total": 4, "healthy": 3})
         self.assertGreaterEqual(s["models"]["loaded"], 2)  # llama3.2:3b + mock-llm
         self.assertEqual(s["requests"]["active"], 2)  # only vLLM reports numeric
+        self.assertIs(type(s["requests"]["active"]), int)
         eps = {e["id"]: e for e in data["endpoints"]}
         self.assertEqual(len(eps), 4)
         for ep in eps.values():
@@ -390,11 +418,13 @@ class TestEndToEnd(unittest.TestCase):
         self.assertIn("InfraMGT", body)
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
         self.assertTrue(headers.get("Content-Security-Policy"))
+        self.assertEqual(headers.get("Cache-Control"), "no-cache")
         for path, ctype in (("/app.js", "text/javascript"),
                             ("/styles.css", "text/css")):
             status, headers, _ = self._fetch(path)
             self.assertEqual(status, 200, path)
             self.assertTrue(headers.get("Content-Type", "").startswith(ctype), path)
+            self.assertEqual(headers.get("Cache-Control"), "no-cache", path)
 
     def test_post_is_read_only(self):
         status, data = self._fetch_json("/api/v1/overview", method="POST")
@@ -407,6 +437,7 @@ class TestEndToEnd(unittest.TestCase):
         req = urllib.request.Request(self._url("/api/v1/stream"))
         with urllib.request.urlopen(req, timeout=5) as r:
             self.assertEqual(r.headers.get("Content-Type"), "text/event-stream")
+            self.assertEqual(r.headers.get("X-Content-Type-Options"), "nosniff")
             event = None
             payload = None
             for _ in range(10):

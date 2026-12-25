@@ -14,7 +14,7 @@ import math
 
 QUALITIES = ("measured", "estimated", "unavailable")
 
-# The 12 known endpoint numeric metric paths (models.* handled separately).
+# The 13 known endpoint numeric metric paths (models.* handled separately).
 ENDPOINT_METRIC_PATHS = (
     "requests.active",
     "requests.queued",
@@ -29,6 +29,23 @@ ENDPOINT_METRIC_PATHS = (
     "metrics.gpu_utilization_pct",
     "metrics.memory_used_bytes",
     "metrics.kv_cache_usage",
+)
+
+ENDPOINT_MODEL_QUALITY_PATHS = (
+    "models.quantization",
+    "models.context_length",
+)
+
+ENDPOINT_QUALITY_PATHS = ENDPOINT_METRIC_PATHS + ENDPOINT_MODEL_QUALITY_PATHS
+
+ENDPOINT_REQUEST_KEYS = tuple(
+    p.split(".", 1)[1] for p in ENDPOINT_METRIC_PATHS if p.startswith("requests.")
+)
+ENDPOINT_TOKEN_KEYS = tuple(
+    p.split(".", 1)[1] for p in ENDPOINT_METRIC_PATHS if p.startswith("tokens.")
+)
+ENDPOINT_METRIC_KEYS = tuple(
+    p.split(".", 1)[1] for p in ENDPOINT_METRIC_PATHS if p.startswith("metrics.")
 )
 
 NODE_STATIC_PATHS = (
@@ -90,7 +107,11 @@ def normalize_endpoint_quality(snapshot):
         section_obj = snapshot.get(section)
         value = num(section_obj.get(key)) if isinstance(section_obj, dict) else None
         q[path] = _quality_entry(value, source, path)
-    models = list(snapshot.get("models_loaded") or []) + list(snapshot.get("models_available") or [])
+    loaded = snapshot.get("models_loaded")
+    avail = snapshot.get("models_available")
+    models = (list(loaded) if isinstance(loaded, list) else []) + (
+        list(avail) if isinstance(avail, list) else []
+    )
     for path, field in (("models.quantization", "quantization"),
                         ("models.context_length", "context_length")):
         present = any(isinstance(m, dict) and m.get(field) is not None for m in models)
@@ -105,14 +126,22 @@ def normalize_node_quality(snapshot):
     q = {}
     for path in NODE_STATIC_PATHS:
         q[path] = _quality_entry(num(_lookup(snapshot, path)), source, path)
-    for i, gpu in enumerate(snapshot.get("gpus") or []):
-        for field in NODE_GPU_FIELDS:
-            path = "gpus.%d.%s" % (i, field)
-            q[path] = _quality_entry(num(gpu.get(field)), source, path)
-    for i, disk in enumerate(snapshot.get("disks") or []):
-        for field in NODE_DISK_FIELDS:
-            path = "disks.%d.%s" % (i, field)
-            q[path] = _quality_entry(num(disk.get(field)), source, path)
+    gpus = snapshot.get("gpus")
+    if isinstance(gpus, list):
+        for i, gpu in enumerate(gpus):
+            if not isinstance(gpu, dict):
+                continue
+            for field in NODE_GPU_FIELDS:
+                path = "gpus.%d.%s" % (i, field)
+                q[path] = _quality_entry(num(gpu.get(field)), source, path)
+    disks = snapshot.get("disks")
+    if isinstance(disks, list):
+        for i, disk in enumerate(disks):
+            if not isinstance(disk, dict):
+                continue
+            for field in NODE_DISK_FIELDS:
+                path = "disks.%d.%s" % (i, field)
+                q[path] = _quality_entry(num(disk.get(field)), source, path)
     snapshot["quality"] = q
     return snapshot
 
@@ -130,17 +159,25 @@ def flatten_node_samples(snapshot, ts):
 
     for path in NODE_STATIC_PATHS:
         add(path, _lookup(snapshot, path))
-    for i, gpu in enumerate(snapshot.get("gpus") or []):
-        for field in NODE_GPU_FIELDS:
-            add("gpus.%d.%s" % (i, field), gpu.get(field))
-    for i, disk in enumerate(snapshot.get("disks") or []):
-        for field in NODE_DISK_FIELDS:
-            add("disks.%d.%s" % (i, field), disk.get(field))
+    gpus = snapshot.get("gpus")
+    if isinstance(gpus, list):
+        for i, gpu in enumerate(gpus):
+            if not isinstance(gpu, dict):
+                continue
+            for field in NODE_GPU_FIELDS:
+                add("gpus.%d.%s" % (i, field), gpu.get(field))
+    disks = snapshot.get("disks")
+    if isinstance(disks, list):
+        for i, disk in enumerate(disks):
+            if not isinstance(disk, dict):
+                continue
+            for field in NODE_DISK_FIELDS:
+                add("disks.%d.%s" % (i, field), disk.get(field))
     return rows
 
 
 def flatten_endpoint_samples(snapshot, ts):
-    """Numeric, non-null endpoint leaves (the 12 known paths; models.* skipped)."""
+    """Numeric, non-null endpoint leaves (the 13 known paths; models.* skipped)."""
     rows = []
     eid = snapshot.get("id")
     q = snapshot.get("quality") or {}
